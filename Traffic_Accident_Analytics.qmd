@@ -1,0 +1,3441 @@
+---
+title: "Traffic Accident Risk, Severity, and Emergency Response Analytics"
+
+---
+
+# 1. Setup and data audit
+
+This synthetic benchmark supports predictive associations, not causal or real-world safety conclusions. Install pandas, numpy, matplotlib, scipy, scikit-learn and jupyter in the Python environment used by Quarto. Place the CSV beside this document. Models are deliberately bounded for practical runtime.
+
+
+```{python}
+%pip install numpy pandas matplotlib seaborn scikit-learn scipy
+```
+
+
+
+
+```{python}
+from pathlib import Path
+import re
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import train_test_split
+from sklearn.dummy import DummyClassifier, DummyRegressor
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor, ExtraTreesClassifier, ExtraTreesRegressor
+from sklearn.metrics import (average_precision_score, roc_auc_score, precision_recall_curve,
+    balanced_accuracy_score, f1_score, mean_absolute_error, mean_squared_error, r2_score,
+    silhouette_score, confusion_matrix, ConfusionMatrixDisplay)
+from sklearn.inspection import permutation_importance
+from sklearn.cluster import KMeans
+from IPython.display import display
+SEED = 42
+import zipfile
+
+with zipfile.ZipFile('synthetic_Traffic_benchmark_200k.csv.zip', 'r') as z:
+    with z.open('synthetic_Traffic_benchmark_200k.csv') as f:
+        raw = pd.read_csv(f)
+print('Shape:', raw.shape, 'Exact duplicates:', raw.duplicated().sum())
+display(pd.DataFrame({'dtype':raw.dtypes, 'missing':raw.isna().sum(), 'unique':raw.nunique()}))
+```
+
+# 2. Text audit and preprocessing
+
+Whitespace-separated words and hyphenated labels are not multi-label fields. Inspect actual delimiters and cardinality before encoding. IDs are identifiers; dates are temporal metadata, not free text. The supplied dataset has categorical labels rather than narrative documents, so TF-IDF would add unnecessary fragmentation. Preserve full category meanings with one-hot encoding. Missing intersection information is kept as an explicit category without assuming it means no intersection. Accident-only missing fields are structural for non-accidents.
+
+```{python}
+text_cols = raw.select_dtypes(include=['object','string']).columns.tolist()
+audit = []
+for c in text_cols:
+    s = raw[c].dropna().astype(str)
+    audit.append({'column':c,'unique':s.nunique(),'multiword':s.str.contains(r'\s+').sum(),
+                  'possible_multilabel':s.str.contains(r'[,;|\n]').sum(),
+                  'examples':s.unique()[:8].tolist()})
+display(pd.DataFrame(audit))
+df = raw.drop_duplicates().copy()
+assert df.Record_ID.is_unique, 'Conflicting IDs require investigation before splitting.'
+for c in text_cols:
+    if c not in ['Record_ID','Timestamp','Date']:
+        df[c] = df[c].str.strip().str.replace(r'\s+', ' ', regex=True).str.casefold()
+        # Keep the original semantic category, not individual words.
+        if df[c].str.contains(r'[,;|\n]', na=False).any():
+            print('Review potential multi-label field:', c)
+df['Intersection_Type'] = df['Intersection_Type'].fillna('not recorded')
+df['Timestamp'] = pd.to_datetime(df.Timestamp, errors='raise')
+df['Date'] = pd.to_datetime(df.Date, errors='raise')
+df['Hour_sin'] = np.sin(2*np.pi*df.Hour/24)
+df['Hour_cos'] = np.cos(2*np.pi*df.Hour/24)
+df['Month_sin'] = np.sin(2*np.pi*df.Month/12)
+df['Month_cos'] = np.cos(2*np.pi*df.Month/12)
+df['Speed_Difference'] = df.Recorded_Speed_kmh - df.Speed_Limit_kmh
+acc = df.loc[df.Accident_Occurred.eq(1)].copy()
+acc['Severe_or_Fatal'] = acc.Accident_Severity.isin(['severe','fatal']).astype(int)
+print('Clean rows:', len(df), 'Accidents:', len(acc))
+display(df.groupby('Accident_Occurred')[['Collision_Type','Dispatch_Priority','Actual_Response_Time_min','Road_Closure_Duration_min']].agg(['count','size']))
+```
+
+# 3. Exploratory data analysis
+
+Compare rates rather than raw counts across exposure groups. These are record-level rates, not population incidence rates. Severity and response distributions are conditional on an accident.
+
+```{python}
+for c in ['Weather','Road_Type','Area_Type','Time_of_Day','Road_Condition']:
+    t = df.groupby(c).Accident_Occurred.agg(['mean','size']).sort_values('mean')
+    display(t)
+    (100*t['mean']).plot.barh(title=f'Accident rate by {c}', xlabel='Accidents per 100 records')
+    plt.tight_layout(); plt.show()
+(df.groupby('Hour').Accident_Occurred.mean()*100).plot(marker='o', ylabel='Accident rate (%)', title='Hourly accident rate')
+plt.show()
+acc.Accident_Severity.value_counts().plot.bar(title='Severity among accidents'); plt.tight_layout(); plt.show()
+for c in ['Actual_Response_Time_min','Road_Closure_Duration_min']:
+    acc[c].plot.hist(bins=40,title=c); plt.xlabel('Minutes'); plt.show()
+    acc.boxplot(column=c,by='Accident_Severity',showfliers=False); plt.suptitle(''); plt.xticks(rotation=20); plt.show()
+```
+
+
+
+
+## Exploratory Data Analysis — Results and Interpretation
+
+### 1. Hourly Accident Rate
+
+The hourly accident rate exhibits a clear bimodal pattern, with two distinct peaks corresponding to morning and evening commuting periods.
+
+Accident rates increase substantially between 6:00 AM and 9:59 AM, reaching approximately 5.0%–5.4%. A second peak occurs between 4:00 PM and 7:59 PM, with accident rates ranging from approximately 5.1% to 5.3%. In comparison, midday accident rates generally range between 3.0% and 3.7%, while nighttime accident rates remain below approximately 2.3%.
+
+These patterns suggest that temporal characteristics are potentially important predictors of accident occurrence. Higher accident rates during commuting periods may be associated with traffic volume, congestion, and driving behavior. However, these potential explanations require further multivariate analysis.
+
+The results also indicate that Hour and Time_of_Day may provide overlapping predictive information, which should be considered when interpreting feature importance.
+
+### 2. Accident Severity Distribution
+
+The accident severity distribution is highly imbalanced. Minor accidents account for the majority of accident observations, followed by moderate accidents, while severe and fatal accidents represent substantially smaller proportions.
+
+When severe and fatal accidents are combined into a high-severity category, they account for only approximately 6% of accident observations based on the plotted frequencies.
+
+This imbalance presents an important challenge for predictive modeling. A model that consistently predicts the majority class could achieve relatively high accuracy while failing to identify severe or fatal accidents.
+
+Therefore, PR-AUC is an appropriate primary evaluation metric for high-severity accident classification. Precision, recall, F1-score, and ROC-AUC should also be examined to provide a more comprehensive assessment of model performance.
+
+Recall is particularly relevant because failing to identify a potentially severe accident may have greater operational consequences than incorrectly classifying a lower-severity accident as severe.
+
+### 3. Emergency Response Time
+
+#### 3.1 Distribution of Actual Response Time
+
+Actual emergency response time exhibits a moderately right-skewed distribution. Most observations are concentrated between approximately 10 and 30 minutes, with the highest frequency occurring around 18–20 minutes.
+
+A smaller proportion of accidents require more than 40 minutes for emergency response, while a limited number of observations exceed 50 minutes.
+
+These longer response times may represent challenging operational or environmental conditions rather than data errors. Consequently, extreme observations should be examined carefully rather than automatically removed.
+
+#### 3.2 Response Time Across Accident Severity Categories
+
+The boxplot comparison reveals substantial overlap in emergency response times across accident severity categories.
+
+Fatal accidents exhibit a slightly higher median response time of approximately 22 minutes, compared with approximately 19–21 minutes for the remaining categories. Severe and fatal accidents also demonstrate relatively wide response time distributions.
+
+However, no clear monotonic relationship is observed between accident severity and emergency response time.
+
+These findings suggest that accident severity alone may not provide sufficient information for accurate response time prediction. Additional traffic, geographical, environmental, and operational characteristics may be necessary to explain response time variability.
+
+MAE is selected as the primary regression evaluation metric because it provides an interpretable measure of average prediction error in minutes. RMSE can supplement MAE by placing greater emphasis on large prediction errors.
+
+### 4. Road Closure Duration
+
+#### 4.1 Distribution of Road Closure Duration
+
+Road closure duration exhibits a strongly right-skewed distribution. Most observations are concentrated below approximately 300 minutes, while a relatively small number of accidents result in closures exceeding 1,000 minutes.
+
+The longest observed closure durations approach 1,800 minutes, equivalent to approximately 30 hours.
+
+This distribution indicates substantial variability in the operational impact of traffic accidents. Extremely long closures may be particularly relevant to traffic management, emergency resource allocation, and transportation planning.
+
+Therefore, these observations should not be automatically excluded solely because of their magnitude.
+
+#### 4.2 Road Closure Duration Across Accident Severity Categories
+
+Unlike emergency response time, road closure duration demonstrates a pronounced positive association with accident severity.
+
+The approximate median closure durations observed in the boxplots are:
+
+| Accident Severity | Median Closure Duration |
+|---|---:|
+| Minor | 120 minutes |
+| Moderate | 230 minutes |
+| Severe | 480 minutes |
+| Fatal | 900 minutes |
+
+The median closure duration of fatal accidents is approximately 7.5 times that of minor accidents. More severe accidents also exhibit greater variability in closure duration.
+
+These findings suggest that accident severity may be an important predictor of road closure duration.
+
+However, its inclusion in predictive modeling must depend on whether severity information is available at the intended prediction time. Using information that becomes available only after the prediction point could introduce data leakage.
+
+Given the strongly skewed distribution, MAE is an appropriate primary evaluation metric, while RMSE provides additional insight into the model's ability to predict unusually long road closures.
+
+### 5. Weather Conditions and Accident Risk
+
+Accident rates vary noticeably across weather conditions.
+
+| Weather | Accident Rate | Observations |
+|---|---:|---:|
+| Clear | 3.48% | 114,802 |
+| Fog | 3.78% | 17,715 |
+| Rain | 4.98% | 43,883 |
+| Snow | 5.93% | 23,003 |
+
+Snowy weather exhibits the highest accident rate, followed by rainy, foggy, and clear weather.
+
+The observed accident rate under snowy conditions is approximately 1.70 times that under clear conditions, while rainy conditions exhibit an accident rate approximately 1.43 times higher.
+
+These findings suggest that adverse weather conditions are associated with elevated accident risk. Potential explanations include reduced visibility, lower road friction, and increased vehicle stopping distances.
+
+It is important to distinguish accident frequency from accident rate. Clear weather accounts for substantially more observations than snowy weather, meaning that a lower accident rate does not necessarily correspond to a lower absolute number of accidents.
+
+Weather is therefore a potentially useful predictor of accident occurrence, although its independent contribution should be evaluated alongside other environmental and traffic-related variables.
+
+### 6. Road Type and Accident Risk
+
+Road type demonstrates substantial differences in observed accident rates.
+
+| Road Type | Accident Rate | Observations |
+|---|---:|---:|
+| Local | 2.01% | 57,780 |
+| Collector | 2.85% | 36,259 |
+| Arterial | 4.46% | 67,427 |
+| Interstate | 7.93% | 37,937 |
+
+Interstate roads exhibit the highest accident rate, followed by arterial, collector, and local roads.
+
+The accident rate on interstate roads is approximately 3.94 times that on local roads, representing a difference of approximately 5.91 percentage points.
+
+Among the categorical variables examined in this exploratory analysis, road type exhibits the largest difference between its highest and lowest category-specific accident rates.
+
+These differences may reflect variations in vehicle speed, traffic density, road design, and driving conditions. Consequently, Road_Type represents a promising predictor of accident occurrence.
+
+Nevertheless, its independent predictive contribution must be evaluated through multivariate modeling and feature importance analysis rather than inferred solely from descriptive statistics.
+
+### 7. Area Type and Accident Risk
+
+Accident rates also vary across geographical area types.
+
+| Area Type | Accident Rate | Observations |
+|---|---:|---:|
+| Rural | 3.71% | 39,575 |
+| Suburban | 3.87% | 79,762 |
+| Urban | 4.57% | 80,066 |
+
+Urban areas exhibit the highest accident rate, followed by suburban and rural areas.
+
+However, the difference between urban and rural accident rates is only approximately 0.85 percentage points, which is considerably smaller than the differences observed across road types and road conditions.
+
+These findings suggest that Area_Type may provide supplementary predictive information, although its standalone discriminatory ability appears relatively limited.
+
+Potential interactions between area type and other variables, such as traffic volume, road type, and time of day, may still contribute to predictive performance. Therefore, the variable should not be excluded solely on the basis of its descriptive association with accident occurrence.
+
+### 8. Time of Day and Accident Risk
+
+The categorical time-of-day analysis is consistent with the hourly accident rate distribution.
+
+| Time of Day | Accident Rate | Observations |
+|---|---:|---:|
+| Night | 1.88% | 32,504 |
+| Midday | 3.40% | 59,317 |
+| Evening Peak | 5.19% | 55,849 |
+| Morning Peak | 5.20% | 51,733 |
+
+Morning and evening peak periods exhibit nearly identical accident rates, both substantially higher than those observed during midday and nighttime periods.
+
+The accident rate during morning peak hours is approximately 2.77 times the nighttime accident rate.
+
+These results reinforce the potential importance of temporal characteristics in accident risk prediction.
+
+However, Hour and Time_of_Day may contain redundant information because the categorical time periods are closely related to the numerical hour variable. This relationship should be considered when evaluating model performance and interpreting individual feature importance scores.
+
+### 9. Road Condition and Accident Risk
+
+Road surface conditions exhibit a noticeable association with accident occurrence.
+
+| Road Condition | Accident Rate | Observations |
+|---|---:|---:|
+| Dry | 3.42% | 118,077 |
+| Wet | 4.80% | 51,737 |
+| Standing Water | 5.06% | 6,586 |
+| Snowy | 5.78% | 13,791 |
+| Icy | 6.14% | 9,212 |
+
+Icy roads exhibit the highest accident rate, followed by snowy roads, standing water, wet roads, and dry roads.
+
+The observed accident rate under icy road conditions is approximately 1.80 times that under dry road conditions.
+
+The overall pattern suggests that deteriorating road surface conditions are associated with increased accident risk. Reduced traction and increased stopping distances may provide possible explanations for these differences.
+
+Although Weather and Road_Condition are related, they represent distinct environmental characteristics. For example, icy or snowy road surfaces may persist after precipitation has ended.
+
+Both variables may therefore contribute useful predictive information. However, their potential correlation should be considered when interpreting feature importance.
+
+### 10. Comparative Analysis of Accident Risk Factors
+
+To compare the descriptive associations of categorical variables with accident occurrence, the difference between the highest and lowest category-specific accident rates is calculated for each variable.
+
+| Variable | Maximum Accident Rate | Minimum Accident Rate | Difference |
+|---|---:|---:|---:|
+| Road_Type | 7.93% | 2.01% | 5.91 pp |
+| Time_of_Day | 5.20% | 1.88% | 3.32 pp |
+| Road_Condition | 6.14% | 3.42% | 2.73 pp |
+| Weather | 5.93% | 3.48% | 2.44 pp |
+| Area_Type | 4.57% | 3.71% | 0.85 pp |
+
+Road type demonstrates the largest descriptive difference in accident rates, followed by time of day, road condition, weather, and area type.
+
+These findings provide preliminary evidence regarding which variables may contribute useful information to accident occurrence prediction.
+
+However, these differences should not be interpreted as formal feature importance rankings. They represent unadjusted descriptive associations and do not account for correlations, interactions, confounding factors, or differences in category sizes.
+
+Subsequent predictive modeling and permutation importance analysis are required to evaluate the actual predictive contribution of these variables.
+
+### 11. Overall EDA Findings and Implications for Predictive Modeling
+
+The exploratory analysis provides several important findings that support the five proposed research questions.
+
+**RQ1 — Accident Occurrence Prediction**
+
+Road type, time of day, road condition, and weather demonstrate meaningful differences in observed accident rates. These variables represent promising predictors of accident occurrence, although their contributions should be evaluated jointly through predictive modeling.
+
+**RQ2 — High-Severity Accident Classification**
+
+Severe and fatal accidents represent a small proportion of accident observations. This substantial class imbalance requires appropriate classification metrics, particularly PR-AUC, precision, recall, and F1-score.
+
+**RQ3 — Emergency Response Time Prediction**
+
+Emergency response times exhibit considerable overlap across accident severity categories. This suggests that severity alone may have limited explanatory power and that additional operational, environmental, and geographical characteristics should be considered.
+
+**RQ4 — Road Closure Duration Prediction**
+
+Road closure duration exhibits a strong descriptive association with accident severity and a substantially right-skewed distribution. Predictive models should account for both typical closure durations and unusually long closures, while avoiding information unavailable at the intended prediction time.
+
+**RQ5 — Traffic Risk Profile Identification**
+
+Differences across temporal, environmental, geographical, and road-related characteristics provide a meaningful foundation for clustering analysis. Clustering may identify distinct traffic profiles associated with different accident rates and severity distributions. The appropriate number of clusters should be determined by jointly considering the Elbow Method, Silhouette Score, and cluster interpretability.
+
+### 12. Conclusion and Limitations
+
+The exploratory data analysis identifies meaningful patterns in accident occurrence, accident severity, emergency response time, and road closure duration.
+
+Temporal patterns, road characteristics, and environmental conditions appear particularly relevant to accident risk prediction. Accident severity demonstrates a substantially stronger descriptive association with road closure duration than with emergency response time.
+
+These findings provide a foundation for subsequent classification, regression, feature importance, and clustering analyses.
+
+Nevertheless, exploratory associations do not establish causality or guarantee predictive performance. The best-performing models, most influential features, and appropriate number of clusters must be determined through subsequent model evaluation.
+
+Furthermore, because the dataset is synthetically generated, the identified relationships may reflect the underlying data generation mechanism. Consequently, the results should be interpreted as patterns within the synthetic dataset rather than direct evidence of real-world traffic accident mechanisms.
+
+
+
+
+
+
+# 4. Modeling framework
+
+Use chronological 60/20/20 splits, with whole dates kept together. Validation selects the model; the untouched test partition estimates generalization. Imputation, scaling and encoding are fitted only on training data. No resampling is performed before splitting. PR-AUC is implemented as average precision (AP), appropriate for rare positives. Classification uses a default 0.5 threshold for secondary metrics; deployment would require cost-based threshold selection. MAE measures typical absolute error in minutes; RMSE penalizes large errors. The baseline is included in tables but excluded from model plots. Permutation importance measures original-column predictive contribution on held-out data, not causal effects; correlated features may share importance.
+
+```{python}
+pre = ['Hour_sin','Hour_cos','Month_sin','Month_cos','Day_of_Week','Time_of_Day','Is_Holiday',
+       'Area_Type','Road_Type','Intersection_Type','Speed_Limit_kmh','Weather','Road_Condition',
+       'Visibility_m','Congestion_Index','Vehicle_Type','Driver_Age','Driver_Experience_yrs',
+       'Vehicle_Age_yrs','Recorded_Speed_kmh','Speed_Difference']
+# Recorded speed and congestion are assumed to be measured before the accident.
+# Remove them if the data collection process cannot establish that timing.
+def prep(X):
+    cat = X.select_dtypes(exclude=np.number).columns.tolist()
+    num = X.select_dtypes(include=np.number).columns.tolist()
+    return ColumnTransformer([
+        ('numeric',Pipeline([('impute',SimpleImputer(strategy='median')),('scale',StandardScaler())]),num),
+        ('category',Pipeline([('impute',SimpleImputer(strategy='constant',fill_value='not recorded')),('encode',OneHotEncoder(handle_unknown='ignore'))]),cat)])
+
+def split(data):
+    dates = np.sort(data.Date.unique())
+    a,b = dates[int(.6*len(dates))],dates[int(.8*len(dates))]
+    return data[data.Date<a],data[(data.Date>=a)&(data.Date<b)],data[data.Date>=b]
+
+def candidates(kind):
+    tree = dict(n_estimators=80,max_depth=14,min_samples_leaf=5,n_jobs=-1,random_state=SEED)
+    if kind=='classification':
+        return {'Dummy Prior':DummyClassifier(strategy='prior'),
+                'Logistic Regression':LogisticRegression(max_iter=500,class_weight='balanced'),
+                'Random Forest':RandomForestClassifier(**tree,class_weight='balanced_subsample'),
+                'Extra Trees':ExtraTreesClassifier(**tree,class_weight='balanced')}
+    return {'Dummy Median':DummyRegressor(strategy='median'),'Ridge':Ridge(alpha=10,solver='lsqr'),
+            'Random Forest':RandomForestRegressor(**tree),'Extra Trees':ExtraTreesRegressor(**tree)}
+
+def metrics(model,X,y,kind):
+    pred=model.predict(X)
+    if kind=='classification':
+        p=model.predict_proba(X)[:,1]
+        return {'AP':average_precision_score(y,p),'ROC_AUC':roc_auc_score(y,p),
+                'Balanced_Accuracy':balanced_accuracy_score(y,pred),'F1':f1_score(y,pred,zero_division=0)}
+    return {'MAE':mean_absolute_error(y,pred),'RMSE':np.sqrt(mean_squared_error(y,pred)),'R2':r2_score(y,pred)}
+
+results={}
+def run_rq(name,data,features,target,kind):
+    tr,va,te=split(data)
+    X,y=tr[features],tr[target]
+    V,v=va[features],va[target]
+    T,t=te[features],te[target]
+    if kind=='classification' and any(z.nunique()!=2 for z in [y,v,t]):
+        print(name, 'Cannot answer: a partition lacks both classes.'); return None
+    print(name, 'Train/validation/test:',len(tr),len(va),len(te))
+    fitted={}; rows=[]
+    for label,est in candidates(kind).items():
+        pipe=Pipeline([('prep',prep(X)),('model',est)])
+        pipe.fit(X,y); fitted[label]=pipe
+        rows.append({'Model':label,**metrics(pipe,V,v,kind)})
+    primary='AP' if kind=='classification' else 'MAE'
+    ranking=pd.DataFrame(rows).set_index('Model').sort_values(primary,ascending=kind!='classification')
+    display(ranking)
+    best=ranking.index[0]
+    # Refit the selected model on train + validation, then evaluate once on test.
+    combined=pd.concat([tr,va])
+    final=Pipeline([('prep',prep(combined[features])),('model',candidates(kind)[best])])
+    final.fit(combined[features],combined[target])
+    test_metrics=metrics(final,T,t,kind)
+    print('Validation-selected model:',best,'Test metrics:',test_metrics)
+    if best.startswith('Dummy'):
+        print('No tested model beats the baseline on validation; useful predictive improvement is not established.')
+    non_dummy=[m for m in ranking.index if not m.startswith('Dummy')]
+    ranking.loc[non_dummy,primary].plot.bar(title=f'{name}: validation {primary}'); plt.tight_layout(); plt.show()
+    if kind=='classification':
+        for label in non_dummy:
+            p=fitted[label].predict_proba(V)[:,1]
+            precision,recall,_=precision_recall_curve(v,p)
+            plt.plot(recall,precision,label=label)
+        plt.axhline(v.mean(),ls='--',color='gray',label='Positive prevalence')
+        plt.xlabel('Recall'); plt.ylabel('Precision'); plt.legend(); plt.title(name+' validation PR curves'); plt.show()
+        if not best.startswith('Dummy'):
+            ConfusionMatrixDisplay.from_predictions(t,final.predict(T)); plt.title(name+' test confusion matrix'); plt.show()
+    else:
+        if not best.startswith('Dummy'):
+            pred=final.predict(T)
+            plt.scatter(t,pred,alpha=.25,s=10); lo=min(t.min(),pred.min()); hi=max(t.max(),pred.max())
+            plt.plot([lo,hi],[lo,hi],'k--'); plt.xlabel('Actual minutes'); plt.ylabel('Predicted minutes'); plt.title(name+' test predictions'); plt.show()
+            plt.scatter(pred,t-pred,alpha=.25,s=10); plt.axhline(0,color='black'); plt.xlabel('Predicted minutes'); plt.ylabel('Residual'); plt.show()
+    interpret=non_dummy[0] if best.startswith('Dummy') else best
+    explainer=final if interpret==best else Pipeline([('prep',prep(combined[features])),('model',candidates(kind)[interpret])]).fit(combined[features],combined[target])
+    sample=T.sample(min(2500,len(T)),random_state=SEED)
+    imp=permutation_importance(explainer,sample,t.loc[sample.index],n_repeats=3,random_state=SEED,
+        scoring='average_precision' if kind=='classification' else 'neg_mean_absolute_error',n_jobs=1)
+    importance=pd.DataFrame({'feature':features,'importance':imp.importances_mean,'sd':imp.importances_std}).sort_values('importance',ascending=False)
+    display(importance)
+    top=importance.head(12).iloc[::-1]
+    plt.barh(top.feature,top.importance,xerr=top.sd); plt.title(name+' permutation importance: '+interpret); plt.xlabel('Decrease in predictive score'); plt.tight_layout(); plt.show()
+    result={'best':best,'model':final,'test':test_metrics,'importance':importance,'validation':ranking,'features':features}
+    results[name]=result
+    return result
+```
+
+# 5. RQ1 — Accident occurrence
+
+Can pre-accident conditions predict occurrence? Exclude severity, collision type, vehicles involved, dispatch, response and closure outcomes. AP must be interpreted against the positive prevalence. The expected response baseline is excluded because its availability before an accident is uncertain.
+
+```{python}
+rq1=run_rq('RQ1',df,pre,'Accident_Occurred','classification')
+```
+
+
+## RQ1 — Traffic Accident Occurrence Prediction
+
+### 1. Research Objective
+
+This research question investigates whether traffic accidents can be predicted using pre-accident traffic, environmental, road-related, and driver-related characteristics. It also examines which features contribute most to accident occurrence prediction.
+
+The problem is formulated as a binary classification task, where Class 0 represents non-accident observations and Class 1 represents accident observations.
+
+### 2. Dataset Splitting
+
+The cleaned dataset contains 199,403 observations, divided into training, validation, and test sets.
+
+| Dataset | Observations |
+|---|---:|
+| Training Set | 119,199 |
+| Validation Set | 40,191 |
+| Test Set | 40,013 |
+| Total | 199,403 |
+
+The training set is used for model estimation, the validation set is used for model comparison and selection, and the independent test set is used for final performance evaluation.
+
+This approach reduces the risk of introducing evaluation bias by selecting models directly based on test performance.
+
+### 3. Model Comparison and Selection
+
+Four classification models are evaluated: Dummy Prior, Logistic Regression, Random Forest, and Extra Trees.
+
+Because accident observations represent only approximately 4.17% of the validation dataset, the classification problem is highly imbalanced. Consequently, Average Precision (AP), a summary measure of the Precision-Recall curve, is selected as the primary model evaluation metric.
+
+Accuracy alone would be misleading because a model that consistently predicts the majority class could achieve high accuracy without successfully identifying any accidents.
+
+#### Validation Performance
+
+| Model | AP | ROC-AUC | Balanced Accuracy | F1 |
+|---|---:|---:|---:|---:|
+| Logistic Regression | 0.091085 | 0.703615 | 0.652341 | 0.134840 |
+| Random Forest | 0.087635 | 0.691893 | 0.598078 | 0.153080 |
+| Extra Trees | 0.084615 | 0.692260 | 0.634418 | 0.146261 |
+| Dummy Prior | 0.041676 | 0.500000 | 0.500000 | 0.000000 |
+
+Logistic Regression achieves the highest AP, ROC-AUC, and Balanced Accuracy among the evaluated models. Although Random Forest achieves the highest F1-score, Logistic Regression is selected because AP is the predefined primary evaluation criterion.
+
+The AP of Logistic Regression is approximately 2.19 times that of the Dummy Prior baseline, representing a relative improvement of approximately 118.6%.
+
+This improvement indicates that Logistic Regression successfully captures predictive information beyond the underlying accident prevalence.
+
+However, the absolute AP remains relatively low, suggesting that accident occurrence is difficult to predict accurately using the available features.
+
+The performance differences among the three non-baseline models are also relatively small. Additional repeated validation or uncertainty analysis would be necessary to determine whether these differences are statistically meaningful.
+
+### 4. Precision-Recall Curve Analysis
+
+The Precision-Recall curves demonstrate that all three non-baseline models generally outperform the positive prevalence baseline across most recall levels.
+
+Logistic Regression maintains relatively competitive precision across several recall ranges, consistent with its superior Average Precision.
+
+Nevertheless, precision decreases as recall increases. When recall approaches 100%, precision gradually approaches the underlying accident prevalence.
+
+This pattern demonstrates a substantial trade-off between identifying a larger proportion of actual accidents and limiting false accident predictions.
+
+The fluctuations observed at extremely low recall levels should be interpreted cautiously because they may result from a small number of positive predictions.
+
+Overall, the Precision-Recall analysis suggests that the models are more suitable for relative accident risk ranking than highly accurate individual accident classification.
+
+### 5. Best Model Test Performance
+
+Logistic Regression is evaluated on the independent test set after being selected using validation AP.
+
+| Metric | Validation Set | Test Set |
+|---|---:|---:|
+| Average Precision | 0.091085 | 0.088026 |
+| ROC-AUC | 0.703615 | 0.705257 |
+| Balanced Accuracy | 0.652341 | 0.660172 |
+| F1-score | 0.134840 | 0.137817 |
+
+The test results are relatively consistent with the validation results. Average Precision decreases slightly, while ROC-AUC, Balanced Accuracy, and F1-score improve marginally.
+
+These findings indicate that the selected model maintains reasonably stable predictive performance across the validation and test datasets, with no substantial deterioration in the reported test metrics.
+
+The test ROC-AUC of 0.705257 indicates moderate discriminatory ability. In other words, the model can distinguish accident observations from non-accident observations better than random ranking.
+
+However, the relatively low AP of 0.088026 indicates that accurately identifying rare accident observations remains challenging.
+
+### 6. Confusion Matrix Analysis
+
+The test confusion matrix provides a more detailed assessment of classification performance at the evaluated decision threshold.
+
+| Classification Outcome | Observations |
+|---|---:|
+| True Negative | 25,393 |
+| False Positive | 12,977 |
+| False Negative | 561 |
+| True Positive | 1,082 |
+
+Based on the confusion matrix, the following classification metrics are obtained:
+
+| Metric | Result |
+|---|---:|
+| Precision | 7.70% |
+| Recall | 65.85% |
+| Specificity | 66.18% |
+| False Positive Rate | 33.82% |
+| False Negative Rate | 34.15% |
+| Accuracy | 66.17% |
+| Balanced Accuracy | 66.02% |
+| F1-score | 0.137817 |
+
+The model successfully identifies 1,082 out of 1,643 actual accident observations, corresponding to a recall of approximately 65.85%.
+
+This indicates that the model captures approximately two-thirds of actual accidents. However, 561 accident observations remain unidentified.
+
+The primary limitation is the relatively low precision of 7.70%. Among the 14,059 observations classified as accidents, only 1,082 correspond to actual accidents, while the remaining 12,977 represent false positives.
+
+Consequently, approximately 92.30% of positive predictions are false alarms at the evaluated classification threshold.
+
+Although the model demonstrates meaningful discriminatory ability, its high false-positive burden limits its suitability as a standalone accident warning system.
+
+Further threshold optimization could be considered depending on the relative operational costs of false positives and false negatives. However, improving precision would generally require accepting a reduction in recall.
+
+### 7. Feature Importance Analysis
+
+Permutation Importance is applied to Logistic Regression to identify the variables that contribute most to predictive performance.
+
+This method evaluates the decrease in predictive performance after randomly shuffling individual features while preserving the remaining variables.
+
+#### Most Important Features
+
+| Rank | Feature | Importance | Standard Deviation |
+|---:|---|---:|---:|
+| 1 | Congestion_Index | 0.055570 | 0.006084 |
+| 2 | Speed_Limit_kmh | 0.019804 | 0.000815 |
+| 3 | Area_Type | 0.011183 | 0.000851 |
+| 4 | Recorded_Speed_kmh | 0.008808 | 0.000696 |
+| 5 | Road_Condition | 0.007355 | 0.003905 |
+| 6 | Visibility_m | 0.003426 | 0.002108 |
+| 7 | Time_of_Day | 0.003251 | 0.004577 |
+| 8 | Road_Type | 0.003011 | 0.000992 |
+| 9 | Weather | 0.002999 | 0.002746 |
+| 10 | Month_cos | 0.001175 | 0.000436 |
+| 11 | Speed_Difference | 0.000664 | 0.000744 |
+| 12 | Hour_sin | 0.000561 | 0.001727 |
+
+#### 7.1 Congestion Index
+
+Congestion_Index is the most influential predictor, with a permutation importance score of 0.055570.
+
+Its importance is approximately 2.81 times that of Speed_Limit_kmh, the second most important feature.
+
+This finding indicates that congestion-related information plays a particularly important role in distinguishing accident observations from non-accident observations.
+
+Traffic density, vehicle spacing, and frequent changes in driving behavior may provide possible explanations for its predictive relevance.
+
+However, permutation importance does not establish whether higher congestion levels increase or decrease predicted accident risk. Additional coefficient analysis or partial dependence analysis would be required to investigate the direction of this relationship.
+
+#### 7.2 Speed Limit
+
+Speed_Limit_kmh ranks second, with an importance score of 0.019804.
+
+Speed limits may capture differences in road design, traffic operating conditions, and typical vehicle speeds.
+
+This variable may also contain information related to Road_Type, as different road categories frequently have different speed limits.
+
+#### 7.3 Area Type
+
+Area_Type ranks third, with an importance score of 0.011183.
+
+Interestingly, the exploratory analysis reveals relatively modest differences in accident rates across rural, suburban, and urban areas. Nevertheless, Area_Type demonstrates meaningful predictive importance when evaluated within the multivariate classification model.
+
+This finding illustrates that variables with relatively weak univariate associations may still provide valuable predictive information when considered alongside other features.
+
+#### 7.4 Recorded Vehicle Speed
+
+Recorded_Speed_kmh ranks fourth, with an importance score of 0.008808.
+
+Together with congestion and speed limits, recorded vehicle speed highlights the predictive relevance of traffic operating conditions and speed-related characteristics.
+
+Nevertheless, recorded speed and congestion measurements must be available before accident occurrence to qualify as valid predictors. Measurements collected after an accident could introduce data leakage.
+
+#### 7.5 Road Condition
+
+Road_Condition ranks fifth, with an importance score of 0.007355.
+
+This result is consistent with the exploratory findings, which demonstrate higher observed accident rates under icy, snowy, and wet road conditions than under dry conditions.
+
+However, the relatively large standard deviation indicates that its estimated importance varies across permutation repetitions. Therefore, its exact ranking should be interpreted cautiously.
+
+#### 7.6 Additional Predictors
+
+Visibility, time of day, road type, and weather demonstrate smaller positive importance scores.
+
+These variables may provide supplementary information regarding environmental conditions and traffic risk.
+
+Their relatively modest individual importance may partly reflect overlapping information among related features. For example, weather may be associated with road conditions and visibility, while road type may be associated with speed limits and congestion.
+
+Similarly, Hour_sin and Hour_cos may provide information that overlaps with Time_of_Day.
+
+### 8. Negative and Low Feature Importance
+
+Several variables demonstrate negative permutation importance scores.
+
+| Feature | Importance |
+|---|---:|
+| Vehicle_Age_yrs | -0.000212 |
+| Intersection_Type | -0.000353 |
+| Vehicle_Type | -0.001017 |
+| Driver_Experience_yrs | -0.001945 |
+| Driver_Age | -0.002672 |
+| Day_of_Week | -0.003325 |
+
+Negative permutation importance indicates that predictive performance improves slightly after the corresponding feature is randomly shuffled.
+
+Possible explanations include weak predictive signals, redundant information, noise, or relationships that do not generalize consistently.
+
+However, negative importance does not imply that these variables reduce accident risk. It also does not establish that removing them would necessarily improve model performance.
+
+A reduced-feature model could be developed and evaluated on the validation set to determine whether excluding low-importance or negative-importance variables improves predictive performance.
+
+Furthermore, the standard deviations reported in the permutation importance analysis represent variability across repeated permutations rather than formal confidence intervals.
+
+### 9. Comparison with Exploratory Data Analysis
+
+The feature importance results reveal several interesting differences from the descriptive EDA findings.
+
+| Feature | EDA Findings | Permutation Importance Rank |
+|---|---|---:|
+| Road_Type | Largest category-specific accident rate difference among the examined categorical variables | 8 |
+| Area_Type | Relatively modest accident rate differences | 3 |
+| Road_Condition | Higher accident rates under adverse surface conditions | 5 |
+| Time_of_Day | Elevated accident rates during commuting periods | 7 |
+| Weather | Higher accident rates under adverse weather conditions | 9 |
+
+Road_Type demonstrates the largest descriptive difference in accident rates among the categorical variables examined during EDA. However, it ranks eighth in the permutation importance analysis.
+
+One possible explanation is that part of the predictive information associated with road type is already captured by speed limits, recorded vehicle speed, and congestion.
+
+Conversely, Area_Type demonstrates relatively modest univariate differences but ranks third in the predictive model, suggesting that it may provide complementary information when evaluated alongside other variables.
+
+These findings highlight an important distinction between descriptive association and predictive importance.
+
+EDA examines unadjusted relationships between individual variables and accident occurrence, whereas permutation importance evaluates how strongly a fitted model depends on individual features for prediction.
+
+Therefore, variables with strong descriptive associations do not necessarily exhibit the highest predictive importance.
+
+### 10. Conclusion and Research Limitations
+
+Logistic Regression is selected as the best-performing model based on validation Average Precision.
+
+The model achieves a validation AP of 0.091085, a test AP of 0.088026, and a test ROC-AUC of 0.705257. These results demonstrate meaningful improvement over the Dummy Prior baseline and indicate moderate accident risk discrimination.
+
+Congestion_Index is identified as the most influential predictor, followed by Speed_Limit_kmh, Area_Type, Recorded_Speed_kmh, and Road_Condition.
+
+The results suggest that traffic operating conditions, speed-related characteristics, geographical context, and road surface conditions contain useful information for accident occurrence prediction.
+
+Nevertheless, the model exhibits substantial limitations. Although it successfully identifies approximately 65.85% of actual accidents, its precision is only 7.70% at the evaluated classification threshold, resulting in a considerable number of false positives.
+
+Therefore, RQ1 can be partially answered. Pre-accident characteristics provide meaningful predictive information, but the available features and evaluated models are insufficient for highly reliable individual accident prediction.
+
+The selected model is more suitable for relative accident risk ranking and identifying potentially high-risk traffic conditions than for standalone real-time accident warning.
+
+Finally, because the dataset is synthetically generated, the identified relationships may reflect the underlying simulation mechanism rather than actual real-world traffic behavior. Feature importance should be interpreted as predictive relevance rather than causal influence, and external validation using real-world traffic data would be necessary before practical deployment.
+
+
+
+
+
+
+
+# 6. RQ2 — Severe or fatal accidents
+
+Among known accidents, can pre-accident characteristics predict severe or fatal outcomes? This combines the two rare high-severity classes and does not distinguish fatal from severe. Exclude collision and dispatch information to avoid uncertain timing and severity proxies.
+
+```{python}
+rq2=run_rq('RQ2',acc,pre,'Severe_or_Fatal','classification')
+```
+
+
+## RQ2 — High-Severity Traffic Accident Prediction
+
+### 1. Research Objective
+
+This research question investigates whether severe or fatal traffic accidents can be predicted using traffic, environmental, road-related, vehicle-related, and driver-related characteristics. It also examines which features contribute most to accident severity prediction.
+
+Unlike RQ1, which predicts whether an accident occurs, RQ2 focuses exclusively on observations in which an accident has already occurred.
+
+The problem is formulated as a binary classification task:
+
+- Class 0: Minor or moderate accidents.
+- Class 1: Severe or fatal accidents.
+
+This distinction allows the research to investigate whether the factors associated with accident occurrence differ from those associated with accident severity.
+
+### 2. Dataset Splitting
+
+The accident-specific dataset contains 8,213 observations, divided into training, validation, and test sets.
+
+| Dataset | Observations |
+|---|---:|
+| Training Set | 4,890 |
+| Validation Set | 1,658 |
+| Test Set | 1,665 |
+| Total | 8,213 |
+
+The training set is used for model estimation, the validation set is used for model comparison and selection, and the independent test set is used for final performance evaluation.
+
+Severe and fatal accidents account for approximately 5.73% of the validation dataset, indicating substantial class imbalance.
+
+Consequently, Average Precision (AP) is selected as the primary evaluation metric. Accuracy alone would be misleading because a model that consistently predicts low-severity accidents could achieve high accuracy without identifying any severe or fatal accidents.
+
+### 3. Model Comparison and Selection
+
+Four classification models are evaluated: Dummy Prior, Logistic Regression, Extra Trees, and Random Forest.
+
+#### Validation Performance
+
+| Model | AP | ROC-AUC | Balanced Accuracy | F1 |
+|---|---:|---:|---:|---:|
+| Logistic Regression | 0.465092 | 0.921682 | 0.859632 | 0.435967 |
+| Extra Trees | 0.404591 | 0.918322 | 0.839570 | 0.455385 |
+| Random Forest | 0.388985 | 0.912840 | 0.804213 | 0.490421 |
+| Dummy Prior | 0.057298 | 0.500000 | 0.500000 | 0.000000 |
+
+Logistic Regression achieves the highest AP, ROC-AUC, and Balanced Accuracy among the evaluated models. Although Random Forest achieves the highest F1-score, Logistic Regression is selected because AP is the predefined primary evaluation criterion.
+
+The validation AP of Logistic Regression is approximately 8.12 times that of the Dummy Prior baseline, representing a relative improvement of approximately 711.71%.
+
+Furthermore, Logistic Regression achieves an AP approximately 14.95% higher than Extra Trees and 19.57% higher than Random Forest.
+
+These results indicate that the available features contain substantial predictive information regarding accident severity.
+
+The superior performance of Logistic Regression may suggest that relatively simple relationships capture important patterns in the dataset. More complex tree-based models may also be affected by the limited number of high-severity observations.
+
+However, these explanations remain hypothetical. Additional repeated validation and uncertainty analysis would be necessary to establish whether the observed performance differences are statistically meaningful.
+
+### 4. Precision-Recall Curve Analysis
+
+The Precision-Recall curves demonstrate that all three non-baseline models substantially outperform the positive prevalence baseline across most recall levels.
+
+Logistic Regression generally maintains higher precision across several recall ranges, particularly at low-to-moderate recall levels.
+
+At a recall of approximately 20%, Logistic Regression achieves precision of approximately 60%–65%, based on the plotted curve. As recall increases, precision generally decreases, demonstrating the trade-off between identifying more severe accidents and limiting false alarms.
+
+The results indicate that the model can identify subsets of accidents with substantially elevated severity risk.
+
+Compared with the accident occurrence prediction results in RQ1, the Precision-Recall curves for RQ2 demonstrate considerably stronger separation from the underlying positive prevalence baseline.
+
+Nevertheless, achieving very high recall still requires accepting a greater number of false-positive predictions.
+
+The appropriate classification threshold should therefore depend on the operational consequences of missed severe accidents and unnecessary emergency resource allocation.
+
+### 5. Best Model Test Performance
+
+Logistic Regression is evaluated on the independent test set after being selected using validation AP.
+
+| Metric | Validation Set | Test Set |
+|---|---:|---:|
+| Average Precision | 0.465092 | 0.468522 |
+| ROC-AUC | 0.921682 | 0.906502 |
+| Balanced Accuracy | 0.859632 | 0.860158 |
+| F1-score | 0.435967 | 0.467192 |
+
+The model demonstrates relatively consistent performance across the validation and test datasets.
+
+Average Precision increases slightly from 0.465092 to 0.468522, while Balanced Accuracy and F1-score also improve. ROC-AUC decreases moderately but remains above 0.90.
+
+These findings indicate that the selected model maintains strong discriminatory performance on the independent test dataset, without substantial deterioration in the reported evaluation metrics.
+
+The test ROC-AUC of 0.906502 indicates that the model has a strong ability to rank severe or fatal accidents above minor or moderate accidents.
+
+However, ROC-AUC measures ranking performance rather than classification accuracy at a specific decision threshold. Consequently, the confusion matrix is required to evaluate the model's actual classification outcomes.
+
+### 6. Confusion Matrix Analysis
+
+The test confusion matrix provides a detailed assessment of classification performance at the evaluated decision threshold.
+
+| Classification Outcome | Observations |
+|---|---:|
+| True Negative | 1,373 |
+| False Positive | 186 |
+| False Negative | 17 |
+| True Positive | 89 |
+
+Based on the confusion matrix, the following evaluation metrics are obtained:
+
+| Metric | Result |
+|---|---:|
+| Precision | 32.36% |
+| Recall | 83.96% |
+| Specificity | 88.07% |
+| False Positive Rate | 11.93% |
+| False Negative Rate | 16.04% |
+| Accuracy | 87.81% |
+| Balanced Accuracy | 86.02% |
+| F1-score | 0.467192 |
+
+#### 6.1 Identification of High-Severity Accidents
+
+The test dataset contains 106 severe or fatal accidents, of which 89 are correctly identified by the model.
+
+This corresponds to a recall of approximately 83.96%, indicating that the model successfully identifies more than four-fifths of high-severity accidents.
+
+High recall is particularly valuable in accident severity prediction because failing to identify severe accidents may contribute to inadequate emergency resource allocation or inappropriate dispatch prioritization.
+
+Nevertheless, 17 severe or fatal accidents remain unidentified, demonstrating that the model cannot completely eliminate missed high-severity cases.
+
+#### 6.2 False Positives and Precision
+
+The model classifies 275 accidents as severe or fatal, of which 89 are actual high-severity accidents and 186 are false positives.
+
+Consequently, precision is approximately 32.36%.
+
+Although approximately 67.64% of high-severity predictions are false positives, the model substantially increases the concentration of severe accidents within the predicted high-risk group.
+
+The underlying prevalence of severe or fatal accidents in the test dataset is approximately 6.37%. In comparison, the predicted high-risk group contains approximately 32.36% severe or fatal accidents, representing approximately 5.08 times the overall test prevalence.
+
+These findings indicate that the model provides meaningful risk stratification despite its remaining false-positive burden.
+
+#### 6.3 Overall Classification Performance
+
+The model achieves a specificity of approximately 88.07%, indicating that it correctly identifies the majority of minor and moderate accidents while maintaining relatively high recall for severe and fatal accidents.
+
+The resulting Balanced Accuracy of approximately 86.02% demonstrates reasonably strong classification performance across both classes.
+
+Nevertheless, further threshold optimization may be necessary depending on the relative operational costs of false positives and false negatives.
+
+The model may therefore be more appropriate as a supplementary accident severity assessment and prioritization tool than as a fully autonomous decision-making system.
+
+### 7. Feature Importance Analysis
+
+Permutation Importance is applied to Logistic Regression to identify the variables that contribute most to accident severity prediction.
+
+The method evaluates the decrease in predictive performance after randomly shuffling an individual feature while preserving the remaining variables.
+
+#### Most Important Features
+
+| Rank | Feature | Importance | Standard Deviation |
+|---:|---|---:|---:|
+| 1 | Vehicle_Type | 0.373003 | 0.008298 |
+| 2 | Road_Type | 0.048172 | 0.012599 |
+| 3 | Congestion_Index | 0.029396 | 0.012466 |
+| 4 | Visibility_m | 0.022070 | 0.014372 |
+| 5 | Area_Type | 0.016311 | 0.005531 |
+| 6 | Weather | 0.016186 | 0.004554 |
+| 7 | Recorded_Speed_kmh | 0.013259 | 0.005300 |
+| 8 | Time_of_Day | 0.012987 | 0.004810 |
+| 9 | Speed_Limit_kmh | 0.012448 | 0.012116 |
+| 10 | Road_Condition | 0.012168 | 0.009366 |
+| 11 | Day_of_Week | 0.011051 | 0.009572 |
+| 12 | Hour_cos | 0.004700 | 0.003193 |
+
+#### 7.1 Vehicle Type
+
+Vehicle_Type is identified as the most influential predictor of accident severity, with a permutation importance score of 0.373003.
+
+Its importance is approximately 7.74 times that of Road_Type, the second most important feature.
+
+The relatively small standard deviation compared with its mean importance also indicates that its estimated predictive contribution is consistent across the reported permutation repetitions.
+
+This result suggests that the model relies heavily on vehicle-related characteristics when distinguishing severe or fatal accidents from minor or moderate accidents.
+
+Potential explanations include differences in vehicle mass, structural protection, collision characteristics, occupant exposure, and safety performance.
+
+However, permutation importance does not indicate which specific vehicle categories are associated with higher severity risk. It also does not establish a causal relationship between vehicle type and accident severity.
+
+Additional category-specific severity rate analysis, regression coefficient interpretation, or predicted probability analysis would be necessary to investigate the direction and magnitude of these relationships.
+
+Furthermore, the unusually dominant importance of Vehicle_Type warrants additional investigation because the synthetic data generation mechanism may have introduced a particularly strong relationship between vehicle type and accident severity.
+
+#### 7.2 Road Type
+
+Road_Type ranks second, with an importance score of 0.048172.
+
+Different road categories may represent different operating speeds, road designs, traffic environments, and collision conditions.
+
+Interestingly, Road_Type ranks eighth in RQ1 but second in RQ2, suggesting that road characteristics provide different levels of predictive information for accident occurrence and accident severity.
+
+Nevertheless, the importance score alone does not establish which road categories are associated with the highest severity risk.
+
+#### 7.3 Congestion Index
+
+Congestion_Index ranks third, with an importance score of 0.029396.
+
+This variable is also the most influential predictor in RQ1, indicating that congestion-related information is relevant to both accident occurrence and accident severity prediction.
+
+However, congestion may have different relationships with these two outcomes.
+
+For example, higher traffic density may increase opportunities for vehicle collisions, while lower operating speeds under congested conditions may limit the severity of certain collisions.
+
+These possibilities illustrate why accident occurrence and accident severity should be investigated separately.
+
+Additional directional analysis would be required to determine whether such relationships are supported by the dataset.
+
+#### 7.4 Visibility
+
+Visibility_m ranks fourth, with an importance score of 0.022070.
+
+Visibility may influence drivers' ability to identify hazards, estimate distances, and respond to dangerous traffic conditions.
+
+Its relatively high importance suggests that environmental visibility provides potentially useful information for accident severity prediction.
+
+However, the comparatively large standard deviation indicates variability across permutation repetitions. Therefore, its exact importance ranking should be interpreted cautiously.
+
+#### 7.5 Area Type and Weather
+
+Area_Type and Weather demonstrate similar importance scores of 0.016311 and 0.016186, respectively.
+
+Area type may capture differences in geographical context, road infrastructure, and traffic operating environments, while weather may reflect differences in visibility, road friction, and vehicle control conditions.
+
+Given the small difference between their importance scores relative to their standard deviations, there is insufficient evidence to conclude that one variable is substantially more influential than the other.
+
+#### 7.6 Additional Predictors
+
+Recorded vehicle speed, time of day, speed limit, road condition, and day of the week demonstrate smaller positive importance scores.
+
+These variables may provide supplementary predictive information, although their individual contributions are substantially lower than that of Vehicle_Type.
+
+Potential information overlap should also be considered. For example, recorded vehicle speed, speed limit, and speed difference may contain related information, while weather, visibility, and road condition may represent overlapping environmental characteristics.
+
+Such relationships can affect individual permutation importance scores and should be considered when interpreting feature rankings.
+
+### 8. Negative and Low Feature Importance
+
+Several variables demonstrate negative permutation importance scores.
+
+| Feature | Importance | Standard Deviation |
+|---|---:|---:|
+| Is_Holiday | -0.000108 | 0.000968 |
+| Driver_Age | -0.001187 | 0.002035 |
+| Month_sin | -0.001189 | 0.000750 |
+| Driver_Experience_yrs | -0.001547 | 0.001822 |
+| Intersection_Type | -0.002549 | 0.011420 |
+| Vehicle_Age_yrs | -0.004732 | 0.025283 |
+| Speed_Difference | -0.008714 | 0.002945 |
+
+Negative permutation importance indicates that predictive performance improves slightly after the corresponding feature is randomly shuffled.
+
+Possible explanations include weak predictive signals, redundant information, noise, or relationships that do not generalize consistently.
+
+Speed_Difference demonstrates the largest negative mean importance. This may partly reflect information overlap with Recorded_Speed_kmh and Speed_Limit_kmh.
+
+Vehicle_Age_yrs also exhibits negative mean importance, but its relatively large standard deviation indicates substantial variability across permutation repetitions.
+
+Nevertheless, negative importance does not establish that these variables reduce accident severity or that removing them would necessarily improve predictive performance.
+
+A reduced-feature model could be developed and evaluated on the validation dataset to investigate whether excluding low-importance or negative-importance variables improves AP.
+
+The reported standard deviations represent variability across repeated permutations rather than formal statistical confidence intervals.
+
+### 9. Comparison Between Accident Occurrence and Accident Severity Prediction
+
+#### 9.1 Predictive Performance Comparison
+
+| Metric | RQ1: Accident Occurrence | RQ2: Accident Severity |
+|---|---:|---:|
+| Best Model | Logistic Regression | Logistic Regression |
+| Validation AP | 0.091085 | 0.465092 |
+| Test AP | 0.088026 | 0.468522 |
+| Test ROC-AUC | 0.705257 | 0.906502 |
+| Test Balanced Accuracy | 0.660172 | 0.860158 |
+| Test F1-score | 0.137817 | 0.467192 |
+| Test Recall | 65.85% | 83.96% |
+| Test Precision | 7.70% | 32.36% |
+| Validation AP-to-Baseline Ratio | 2.19 | 8.12 |
+
+Although RQ2 uses substantially fewer observations than RQ1, the selected model demonstrates considerably stronger predictive performance.
+
+The higher ROC-AUC, Balanced Accuracy, and improvement relative to the respective AP baseline suggest that accident severity is more distinguishable using the available features than accident occurrence within this synthetic dataset.
+
+Nevertheless, the two research questions involve different target variables, sample populations, and positive class prevalences. Therefore, their absolute AP values should not be interpreted as directly equivalent measures of prediction difficulty.
+
+#### 9.2 Feature Importance Comparison
+
+| Feature | RQ1 Rank | RQ2 Rank |
+|---|---:|---:|
+| Congestion_Index | 1 | 3 |
+| Speed_Limit_kmh | 2 | 9 |
+| Area_Type | 3 | 5 |
+| Recorded_Speed_kmh | 4 | 7 |
+| Road_Condition | 5 | 10 |
+| Visibility_m | 6 | 4 |
+| Time_of_Day | 7 | 8 |
+| Road_Type | 8 | 2 |
+| Weather | 9 | 6 |
+| Vehicle_Type | 18 | 1 |
+
+The feature importance results reveal substantial differences between accident occurrence and accident severity prediction.
+
+Vehicle_Type demonstrates the most notable change. Its permutation importance is negative in RQ1 but strongly positive in RQ2, where it becomes the dominant predictor.
+
+This suggests that vehicle type provides limited additional predictive value for determining whether an accident occurs but contains substantial information for distinguishing high-severity accidents from low-severity accidents.
+
+Conversely, Congestion_Index and Speed_Limit_kmh demonstrate greater relative importance in accident occurrence prediction.
+
+Road_Type also becomes substantially more prominent in accident severity prediction, increasing from eighth place in RQ1 to second place in RQ2.
+
+These findings highlight the importance of distinguishing accident occurrence from accident severity. Factors associated with the probability of an accident occurring may differ from those associated with its consequences after occurrence.
+
+However, because the models have different prediction targets, sample populations, and scoring baselines, their absolute permutation importance values should not be directly subtracted or interpreted as changes in causal effects.
+
+### 10. Research Limitations and Further Analysis
+
+#### 10.1 Dependence on Vehicle Type
+
+The dominant importance of Vehicle_Type suggests that the selected model may rely heavily on a single predictor.
+
+An additional ablation analysis could be conducted by comparing three Logistic Regression models:
+
+- A full-feature model containing all available predictors.
+- A vehicle-only model containing only Vehicle_Type.
+- A reduced-feature model excluding Vehicle_Type.
+
+Comparing their validation AP scores would help determine how much predictive information is provided by vehicle type alone and whether the remaining variables retain meaningful predictive value.
+
+This analysis has not yet been conducted, so it cannot be concluded that Vehicle_Type alone is sufficient for accurate severity prediction.
+
+#### 10.2 Limited High-Severity Observations
+
+Despite the relatively large original dataset, severe and fatal accidents represent a small proportion of the accident-specific sample.
+
+The test dataset contains only 106 high-severity accidents. Consequently, changes in a relatively small number of classification outcomes may noticeably affect precision, recall, and F1-score.
+
+Repeated cross-validation or bootstrap confidence intervals could provide additional evidence regarding model stability and evaluation uncertainty.
+
+#### 10.3 Prediction Timing and Data Leakage
+
+Variables such as Recorded_Speed_kmh and Congestion_Index must be available at the intended severity prediction time.
+
+If these measurements are collected after the accident and are influenced by its consequences, their inclusion could introduce data leakage.
+
+Therefore, the temporal availability of all predictors should be verified before interpreting the model as an early accident severity prediction system.
+
+#### 10.4 Synthetic Data Limitations
+
+Because the dataset is synthetically generated, the observed relationships may reflect the underlying simulation rules rather than real-world accident mechanisms.
+
+In particular, the unusually high importance of Vehicle_Type may result from assumptions incorporated into the synthetic data generation process.
+
+External validation using real-world accident records would therefore be necessary before considering practical deployment.
+
+### 11. Conclusion
+
+Logistic Regression is selected as the best-performing model for high-severity accident prediction based on validation Average Precision.
+
+The model achieves a validation AP of 0.465092, a test AP of 0.468522, and a test ROC-AUC of 0.906502, demonstrating substantial improvement over the Dummy Prior baseline and strong discriminatory ability within the evaluated dataset.
+
+At the evaluated classification threshold, the model successfully identifies approximately 83.96% of severe or fatal accidents while maintaining a specificity of approximately 88.07%.
+
+Vehicle_Type is identified as the most influential predictor, followed by Road_Type, Congestion_Index, and Visibility_m.
+
+The comparison with RQ1 reveals that the factors contributing to accident occurrence prediction differ substantially from those contributing to accident severity prediction. Vehicle type is particularly important for severity classification, whereas congestion and speed-related characteristics demonstrate greater relative importance for accident occurrence prediction.
+
+Therefore, RQ2 can be answered affirmatively within the scope of the synthetic dataset. The available features provide substantial predictive information for identifying severe or fatal accidents.
+
+Nevertheless, the model's precision of 32.36% indicates a considerable remaining false-positive burden. Its most appropriate potential application is supplementary accident severity risk assessment, emergency response prioritization, and resource allocation rather than fully autonomous severity classification.
+
+Finally, feature importance should be interpreted as predictive relevance rather than causal influence, and the findings should not be generalized to real-world traffic accidents without further validation.
+
+
+
+
+
+# 7. RQ3 — Emergency response time
+
+Predict actual response time at dispatch, assuming the baseline estimate and dispatch priority are available at that point. Exclude final severity, closure duration and actual response from predictors. Collision details are omitted because their availability at dispatch is uncertain. Compare with the provided operational estimate as an additional reference, not a fitted candidate.
+
+```{python}
+response_features=pre+['Baseline_Expected_Response_Time_min','Dispatch_Priority']
+rq3=run_rq('RQ3',acc,response_features,'Actual_Response_Time_min','regression')
+_,_,response_test=split(acc)
+print('Provided baseline estimate test MAE:',mean_absolute_error(response_test.Actual_Response_Time_min,response_test.Baseline_Expected_Response_Time_min))
+```
+
+
+## RQ3 — Emergency Response Time Prediction
+
+### 1. Research Objective
+
+This research question investigates whether actual emergency response time following a traffic accident can be accurately predicted using traffic conditions, environmental characteristics, road-related information, vehicle characteristics, and emergency dispatch information.
+
+It also examines which features contribute most to response time prediction and whether machine learning can improve the baseline response time estimate provided in the dataset.
+
+Unlike RQ1 and RQ2, which are binary classification tasks, RQ3 is formulated as a regression problem.
+
+The target variable is `Actual_Response_Time_min`, representing actual emergency response time in minutes.
+
+Accurate response time prediction may support emergency resource allocation, dispatch planning, delay management, and operational decision-making.
+
+### 2. Dataset Splitting
+
+The analysis focuses exclusively on observations in which traffic accidents have occurred, resulting in a dataset of 8,213 observations.
+
+| Dataset | Observations |
+|---|---:|
+| Training Set | 4,890 |
+| Validation Set | 1,658 |
+| Test Set | 1,665 |
+| Total | 8,213 |
+
+The training set is used for model estimation, the validation set is used for model comparison and selection, and the independent test set is used for final performance evaluation.
+
+### 3. Model Comparison and Selection
+
+Four regression models are evaluated: Dummy Median, Ridge Regression, Random Forest, and Extra Trees.
+
+Mean Absolute Error (MAE) is selected as the primary evaluation metric because it directly measures the average absolute prediction error in minutes, making the results easy to interpret within an emergency response context.
+
+Root Mean Squared Error (RMSE) and R-squared (R²) are also reported to evaluate larger prediction errors and overall predictive performance.
+
+#### Validation Performance
+
+| Model | MAE | RMSE | R² |
+|---|---:|---:|---:|
+| Random Forest | 2.560372 | 3.215209 | 0.837472 |
+| Ridge | 2.576386 | 3.251412 | 0.833791 |
+| Extra Trees | 2.631804 | 3.306399 | 0.828121 |
+| Dummy Median | 6.199397 | 8.085120 | -0.027742 |
+
+Random Forest achieves the lowest MAE, the lowest RMSE, and the highest R² among the evaluated models. Consequently, Random Forest is selected as the best-performing model based on validation MAE.
+
+Compared with Dummy Median, Random Forest reduces validation MAE by approximately 58.70%, indicating that the available features contain substantial predictive information regarding emergency response time.
+
+However, the performance difference between Random Forest and Ridge Regression is relatively small.
+
+| Comparison | MAE Reduction |
+|---|---:|
+| Random Forest vs. Dummy Median | 58.70% |
+| Random Forest vs. Ridge | 0.62% |
+| Random Forest vs. Extra Trees | 2.71% |
+
+Random Forest improves upon Ridge Regression by approximately 0.016 minutes, equivalent to less than one second of average absolute prediction error.
+
+Although Random Forest is selected according to the predefined evaluation criterion, Ridge Regression remains a competitive alternative because of its simpler structure, computational efficiency, and interpretability.
+
+Additional repeated validation would be necessary to determine whether the observed performance difference is statistically or operationally meaningful.
+
+The negative R² of Dummy Median indicates that its squared-error performance is worse than the mean-based reference used in the R² calculation. In contrast, all three non-baseline models achieve validation R² values above 0.82, demonstrating substantial predictive improvement.
+
+### 4. Best Model Test Performance
+
+Random Forest is evaluated on the independent test set after being selected using validation MAE.
+
+| Metric | Validation Set | Test Set |
+|---|---:|---:|
+| MAE | 2.560372 | 2.483926 |
+| RMSE | 3.215209 | 3.118700 |
+| R² | 0.837472 | 0.852853 |
+
+The selected model achieves slightly better performance on the test set across all three evaluation metrics.
+
+MAE decreases from 2.560372 to 2.483926 minutes, RMSE decreases from 3.215209 to 3.118700 minutes, and R² increases from 0.837472 to 0.852853.
+
+These findings indicate that the model maintains relatively stable predictive performance across the validation and test datasets, with no substantial deterioration in the reported test metrics.
+
+The test MAE of approximately 2.48 minutes indicates that predicted emergency response times differ from actual response times by approximately 2.48 minutes on average.
+
+The test RMSE of approximately 3.12 minutes indicates the presence of some larger prediction errors, as RMSE assigns greater weight to substantial deviations.
+
+Furthermore, the test R² of approximately 0.853 indicates that the model explains approximately 85.29% of the variation in actual emergency response time relative to the mean-based reference.
+
+Overall, these results demonstrate strong predictive performance within the evaluated dataset. However, they do not establish that every individual response time can be predicted within the average error range.
+
+### 5. Actual versus Predicted Response Time Analysis
+
+The actual-versus-predicted scatter plot evaluates the relationship between observed emergency response times and the predictions generated by Random Forest.
+
+The diagonal reference line represents perfect predictions, where predicted response time equals actual response time.
+
+Most observations are concentrated relatively close to the diagonal line, demonstrating a strong positive relationship between actual and predicted response times.
+
+The model appears particularly effective for response times within the central range of the observed distribution, approximately 10–35 minutes.
+
+Nevertheless, several prediction patterns deserve further consideration.
+
+#### 5.1 Overprediction of Short Response Times
+
+Some observations with relatively short actual response times appear above the diagonal reference line.
+
+This indicates that the model occasionally predicts longer response times than those actually observed.
+
+Such overprediction may partly reflect the limited representation of extremely short response times or the tendency of regression predictions to move toward the central region of the target distribution.
+
+#### 5.2 Underprediction of Long Response Times
+
+Several observations with actual response times exceeding approximately 40 minutes appear below the diagonal reference line.
+
+This indicates that the model occasionally underestimates longer emergency response times.
+
+Underprediction is particularly relevant in emergency management because unexpectedly long response times may require additional operational preparation or alternative resource allocation.
+
+#### 5.3 Regression Toward the Mean
+
+The observed patterns may reflect a tendency toward prediction shrinkage, where relatively short response times are sometimes overestimated and relatively long response times are sometimes underestimated.
+
+Random Forest predictions are generated by averaging predictions across multiple decision trees, which may limit the model's ability to reproduce extreme target values.
+
+Furthermore, the relatively limited number of extreme observations may reduce the model's ability to learn their characteristics.
+
+However, these interpretations are based on visual inspection. Additional grouped error analysis would be necessary to determine whether systematic prediction bias exists across different response time ranges.
+
+### 6. Residual Analysis
+
+The residual plot evaluates prediction errors across different predicted response times.
+
+Most residuals are distributed around zero, and a substantial proportion appear concentrated within approximately ±5 minutes.
+
+The plot does not reveal a particularly pronounced systematic curvature, suggesting that the model captures much of the underlying relationship between the predictors and actual response time.
+
+Nevertheless, several observations exhibit substantially larger prediction errors, including residuals with absolute values exceeding 10 minutes.
+
+These observations demonstrate that strong overall model performance does not eliminate individual prediction failures.
+
+#### 6.1 Error Variability
+
+The dispersion of residuals varies somewhat across predicted response time ranges, although the plot does not display a clearly pronounced funnel-shaped pattern.
+
+Therefore, visual inspection alone does not provide sufficient evidence to conclude that severe heteroscedasticity is present.
+
+Additional analysis of residual variance and MAE across predicted response time groups would provide a more reliable assessment of error consistency.
+
+Although constant residual variance is not a training requirement for Random Forest, understanding how prediction uncertainty changes across response time ranges remains operationally important.
+
+#### 6.2 Extreme Prediction Errors
+
+The presence of several relatively large residuals is particularly relevant to emergency response planning.
+
+While the average absolute prediction error is approximately 2.48 minutes, individual errors exceeding 10 minutes may have important operational implications.
+
+Additional evaluation metrics could therefore include:
+
+- Median Absolute Error.
+- The 90th and 95th percentiles of absolute prediction error.
+- The proportion of predictions within ±5 minutes.
+- The proportion of underestimated response times.
+- Mean residual and grouped prediction errors.
+
+These metrics would complement MAE and RMSE by providing a more detailed assessment of prediction reliability and extreme-error behavior.
+
+### 7. Feature Importance Analysis
+
+Permutation Importance is applied to Random Forest to identify the variables that contribute most to emergency response time prediction.
+
+This method evaluates the decrease in predictive performance after randomly shuffling an individual feature while preserving the remaining variables.
+
+#### Most Important Features
+
+| Rank | Feature | Importance | Standard Deviation |
+|---:|---|---:|---:|
+| 1 | Baseline_Expected_Response_Time_min | 4.710661 | 0.081250 |
+| 2 | Congestion_Index | 1.378204 | 0.022647 |
+| 3 | Visibility_m | 0.686089 | 0.016319 |
+| 4 | Dispatch_Priority | 0.542596 | 0.017739 |
+| 5 | Area_Type | 0.428818 | 0.027618 |
+| 6 | Vehicle_Age_yrs | 0.006003 | 0.001895 |
+| 7 | Speed_Difference | 0.004823 | 0.006575 |
+| 8 | Vehicle_Type | 0.003520 | 0.001349 |
+| 9 | Day_of_Week | 0.002306 | 0.002126 |
+| 10 | Month_sin | 0.002014 | 0.001252 |
+| 11 | Time_of_Day | 0.001166 | 0.002301 |
+| 12 | Intersection_Type | 0.001078 | 0.000788 |
+
+The feature importance results reveal a highly concentrated predictive structure.
+
+The five most important features demonstrate substantially larger importance scores than the remaining variables. In particular, the importance of Area_Type, the fifth-ranked feature, is approximately 71.43 times that of Vehicle_Age_yrs, the sixth-ranked feature.
+
+This substantial difference suggests that emergency response time prediction relies primarily on a relatively small subset of the available variables.
+
+The exact units of the importance scores depend on the scoring function used in the permutation importance calculation. If negative MAE is used, the scores represent increases in MAE following feature permutation.
+
+#### 7.1 Baseline Expected Response Time
+
+Baseline_Expected_Response_Time_min is identified as the most influential predictor, with a permutation importance score of 4.710661.
+
+Its importance is approximately 3.42 times that of Congestion_Index, the second most important predictor.
+
+The relatively small standard deviation compared with its mean importance also indicates consistent predictive relevance across the reported permutation repetitions.
+
+Because this variable already represents an initial response time estimate, it may contain substantial information regarding the expected emergency response process.
+
+Random Forest may use this initial estimate as a foundation and refine it by incorporating additional traffic, environmental, geographical, and dispatch-related information.
+
+Consequently, RQ3 can also be interpreted as a baseline estimate refinement problem rather than exclusively as a response time prediction problem.
+
+This distinction has practical relevance because emergency management systems may already provide preliminary response time estimates. Machine learning could potentially improve these estimates without completely replacing existing estimation systems.
+
+However, the temporal availability and generation process of the baseline estimate must be verified to ensure that it does not incorporate information obtained after the actual response has been completed.
+
+#### 7.2 Congestion Index
+
+Congestion_Index ranks second, with an importance score of 1.378204.
+
+Traffic congestion may influence road accessibility, emergency vehicle movement, travel speed, and overall transportation efficiency.
+
+Its substantial importance suggests that traffic operating conditions provide valuable information beyond the baseline response time estimate.
+
+Interestingly, Congestion_Index ranks among the three most important predictors across all three research questions.
+
+| Research Question | Importance Rank |
+|---|---:|
+| RQ1 — Accident Occurrence | 1 |
+| RQ2 — Accident Severity | 3 |
+| RQ3 — Emergency Response Time | 2 |
+
+This finding highlights the broad predictive relevance of congestion across different stages of the traffic accident process.
+
+Nevertheless, permutation importance does not establish the direction or causal magnitude of the relationship between congestion and response time.
+
+#### 7.3 Visibility
+
+Visibility_m ranks third, with an importance score of 0.686089.
+
+Visibility may influence safe emergency vehicle operating speeds, hazard detection, and navigation under adverse environmental conditions.
+
+Its importance indicates that environmental visibility provides meaningful predictive information regarding emergency response time.
+
+Visibility also becomes increasingly prominent across the three research questions, ranking sixth in RQ1, fourth in RQ2, and third in RQ3.
+
+The relatively low importance of Weather and Road_Condition in RQ3 may partly reflect overlapping information already captured by visibility and congestion.
+
+However, further analysis would be necessary to establish whether these variables provide redundant information.
+
+#### 7.4 Dispatch Priority
+
+Dispatch_Priority ranks fourth, with an importance score of 0.542596.
+
+Unlike most predictors used in RQ1 and RQ2, dispatch priority directly reflects emergency management and operational decision-making.
+
+Different priority levels may correspond to differences in dispatch procedures, resource allocation, and response urgency.
+
+The importance of this variable suggests that emergency response time is associated not only with external traffic and environmental conditions but also with internal operational characteristics.
+
+Nevertheless, permutation importance does not indicate whether higher dispatch priority is associated with shorter or longer response times.
+
+Additional category-specific analysis, partial dependence analysis, or other directional interpretation methods would be required to investigate this relationship.
+
+Furthermore, dispatch priority must be available at the intended prediction time. If the model is intended to generate predictions before dispatch priority is assigned, this variable would not be an appropriate input.
+
+#### 7.5 Area Type
+
+Area_Type ranks fifth, with an importance score of 0.428818.
+
+Different geographical environments may exhibit differences in road infrastructure, traffic density, emergency service accessibility, and resource distribution.
+
+For example, urban areas may benefit from greater emergency resource availability while simultaneously experiencing heavier congestion. Rural areas may experience less congestion but require longer travel distances.
+
+These competing characteristics illustrate why the relationship between geographical context and emergency response time may be complex.
+
+Area_Type ranks among the five most important predictors across all three research questions, suggesting that geographical context provides relatively consistent predictive information.
+
+### 8. Low and Negative Feature Importance
+
+Most remaining predictors exhibit importance scores close to zero.
+
+#### Selected Low-Importance Features
+
+| Feature | Importance |
+|---|---:|
+| Vehicle_Age_yrs | 0.006003 |
+| Speed_Difference | 0.004823 |
+| Vehicle_Type | 0.003520 |
+| Day_of_Week | 0.002306 |
+| Month_sin | 0.002014 |
+| Time_of_Day | 0.001166 |
+| Intersection_Type | 0.001078 |
+| Speed_Limit_kmh | 0.000787 |
+| Hour_cos | 0.000568 |
+| Driver_Experience_yrs | 0.000564 |
+| Driver_Age | 0.000537 |
+
+These results suggest that the additional predictive contribution of vehicle, driver, temporal, and several road-related characteristics is relatively limited once the dominant predictors are included.
+
+Vehicle_Type provides a particularly interesting comparison with RQ2. Although it is the most influential predictor of accident severity, its contribution to emergency response time prediction is comparatively small.
+
+This finding illustrates that factors associated with accident consequences do not necessarily provide substantial additional information regarding subsequent emergency response operations.
+
+Several variables also demonstrate negative permutation importance.
+
+| Feature | Importance | Standard Deviation |
+|---|---:|---:|
+| Is_Holiday | -0.000098 | 0.000052 |
+| Weather | -0.000519 | 0.000182 |
+| Road_Condition | -0.001166 | 0.001137 |
+| Road_Type | -0.002055 | 0.001024 |
+| Recorded_Speed_kmh | -0.006005 | 0.002111 |
+
+Negative permutation importance indicates that predictive performance improves slightly after the corresponding feature is randomly shuffled.
+
+Possible explanations include weak predictive signals, redundant information, noise, or relationships that do not generalize consistently.
+
+However, the absolute magnitudes of these negative importance scores are relatively small. Therefore, they should not be interpreted as evidence that the corresponding variables reduce emergency response time.
+
+Given the highly concentrated importance structure, a reduced-feature model containing only the five dominant predictors could be evaluated to determine whether similar predictive performance can be achieved with fewer variables.
+
+Such an approach may improve computational efficiency, simplify data collection, and increase model interpretability.
+
+Nevertheless, the reduced-feature model has not yet been evaluated, so its predictive performance cannot be established from the current results.
+
+### 9. Comparison with the Provided Baseline Estimate
+
+An important component of RQ3 is evaluating whether machine learning improves the response time estimate already provided in the dataset.
+
+The baseline estimate is represented by `Baseline_Expected_Response_Time_min`.
+
+#### Test Performance Comparison
+
+| Prediction Method | Test MAE (Minutes) |
+|---|---:|
+| Provided Baseline Estimate | 9.864805 |
+| Random Forest | 2.483926 |
+| Absolute MAE Reduction | 7.380879 |
+| Relative MAE Reduction | 74.82% |
+
+Random Forest substantially improves prediction accuracy compared with the original baseline estimate.
+
+The average absolute prediction error decreases from approximately 9.86 minutes to 2.48 minutes, representing an absolute reduction of approximately 7.38 minutes and a relative reduction of approximately 74.82%.
+
+These results demonstrate that machine learning can substantially improve the response time estimates provided within the evaluated dataset.
+
+#### 9.1 Predictive Value of the Baseline Estimate
+
+Although the original baseline estimate exhibits relatively large prediction errors when used independently, it remains the most important predictor in Random Forest.
+
+These findings are not contradictory.
+
+An initial estimate may contain valuable information regarding relative response time differences while remaining insufficiently accurate as a standalone prediction.
+
+Random Forest may improve this estimate by incorporating congestion, visibility, dispatch priority, geographical context, and other available characteristics.
+
+Alternatively, part of the improvement may result from correcting systematic bias in the original estimate.
+
+Additional analysis would be necessary to distinguish improvements resulting from baseline recalibration from improvements resulting from supplementary predictors.
+
+#### 9.2 Distinction Between Statistical and Provided Baselines
+
+Dummy Median and the provided baseline estimate represent different benchmarking approaches.
+
+Dummy Median provides a simple statistical reference for evaluating whether machine learning captures predictive information beyond a constant prediction.
+
+The provided baseline estimate represents the initial response time estimate available within the dataset.
+
+The reported Dummy Median MAE is calculated on the validation set, whereas the provided baseline estimate MAE is calculated on the test set. Therefore, their reported values should not be directly compared without evaluating both methods on the same dataset.
+
+#### 9.3 Operational Interpretation
+
+The reduction in prediction error should not be interpreted as an equivalent reduction in actual emergency response time.
+
+The results demonstrate improved response time estimation rather than directly improved emergency response efficiency.
+
+More accurate predictions may support better resource allocation, dispatch planning, and delay management. However, these potential operational benefits would require additional evaluation using actual emergency management outcomes.
+
+### 10. Comparison Across RQ1, RQ2, and RQ3
+
+#### 10.1 Best Model Comparison
+
+| Research Question | Best Model | Primary Metric | Test Performance |
+|---|---|---|---:|
+| RQ1 — Accident Occurrence | Logistic Regression | AP | 0.088026 |
+| RQ2 — Accident Severity | Logistic Regression | AP | 0.468522 |
+| RQ3 — Emergency Response Time | Random Forest | MAE | 2.483926 min |
+
+Logistic Regression achieves the best validation performance for accident occurrence and accident severity prediction, while Random Forest achieves the best validation performance for emergency response time prediction.
+
+These findings illustrate that different research objectives may benefit from different modeling approaches.
+
+Nevertheless, the relatively small performance difference between Random Forest and Ridge Regression indicates that the advantage of the more complex model is limited in RQ3.
+
+Because the research questions involve different target variables and evaluation metrics, their absolute performance scores should not be directly compared as equivalent measures of predictive accuracy.
+
+#### 10.2 Feature Importance Comparison
+
+| Feature | RQ1 Rank | RQ2 Rank | RQ3 Rank |
+|---|---:|---:|---:|
+| Congestion_Index | 1 | 3 | 2 |
+| Area_Type | 3 | 5 | 5 |
+| Visibility_m | 6 | 4 | 3 |
+| Vehicle_Type | 18 | 1 | 8 |
+| Speed_Limit_kmh | 2 | 9 | 13 |
+| Recorded_Speed_kmh | 4 | 7 | 23 |
+| Road_Type | 8 | 2 | 22 |
+| Road_Condition | 5 | 10 | 21 |
+| Baseline_Expected_Response_Time_min | — | — | 1 |
+| Dispatch_Priority | — | — | 4 |
+
+The feature importance results reveal substantial differences across accident occurrence, accident severity, and emergency response time prediction.
+
+Congestion_Index demonstrates consistently high predictive importance across all three research questions, ranking among the three most influential features in every model.
+
+Area_Type and Visibility_m also provide relatively consistent predictive information across different research objectives.
+
+In contrast, Vehicle_Type is particularly important for accident severity prediction but contributes relatively little to emergency response time prediction.
+
+Speed_Limit_kmh and Recorded_Speed_kmh demonstrate greater relative importance in accident occurrence prediction, whereas baseline response time and dispatch priority dominate the emergency response time model.
+
+These findings suggest that different stages of the traffic accident process involve distinct predictive characteristics.
+
+Traffic operating conditions are particularly relevant to accident occurrence, vehicle and road characteristics are prominent in accident severity prediction, and operational information becomes especially important when predicting emergency response time.
+
+However, these comparisons should be interpreted in terms of relative predictive importance rather than causal influence. The models use different targets, sample populations, and evaluation metrics, which limit direct comparisons of absolute importance scores.
+
+### 11. Research Limitations and Further Analysis
+
+#### 11.1 Dependence on the Baseline Estimate
+
+The dominant importance of Baseline_Expected_Response_Time_min indicates that Random Forest relies heavily on an existing response time estimate.
+
+An ablation analysis could be conducted by comparing:
+
+- A full-feature model containing all predictors.
+- A reduced-feature model containing the five most important predictors.
+- A baseline-only model containing only the original response time estimate.
+- A model excluding the baseline response time estimate.
+
+This comparison would help determine how much predictive information is provided by the original estimate and whether the remaining variables can independently support accurate response time prediction.
+
+These alternative models have not yet been evaluated, so their performance cannot be established from the current results.
+
+#### 11.2 Limited Differences Between Non-Baseline Models
+
+Although Random Forest achieves the best validation performance, Ridge Regression and Extra Trees produce relatively similar results.
+
+Repeated cross-validation or additional uncertainty analysis would help determine whether the observed performance differences are stable and meaningful.
+
+#### 11.3 Prediction Errors for Extreme Response Times
+
+The actual-versus-predicted plot suggests that the model may overestimate some short response times and underestimate some long response times.
+
+Additional grouped error analysis could identify whether prediction accuracy varies systematically across different response time ranges.
+
+Prediction intervals or quantile regression could also be considered to provide uncertainty estimates rather than relying exclusively on point predictions.
+
+#### 11.4 Prediction Timing and Data Leakage
+
+Baseline response time and dispatch priority must be available before the intended prediction is generated.
+
+If either variable incorporates information obtained after the actual response process has occurred, its inclusion could introduce data leakage.
+
+Therefore, the generation process and temporal availability of these predictors should be verified before interpreting the model as a prospective emergency response prediction system.
+
+#### 11.5 Synthetic Data Limitations
+
+Because the dataset is synthetically generated, the strong predictive relationships may reflect assumptions incorporated into the underlying simulation mechanism.
+
+In particular, actual response time may have been generated using baseline response time, congestion, visibility, dispatch priority, and geographical characteristics.
+
+If this is the case, the model's strong performance may partly reflect its ability to recover the synthetic data generation rules.
+
+However, the generation formula has not been established from the available results.
+
+External validation using real-world emergency response records would therefore be necessary before considering practical deployment.
+
+### 12. Conclusion
+
+Random Forest is selected as the best-performing model for emergency response time prediction based on validation MAE.
+
+The model achieves a validation MAE of 2.560372 minutes, a test MAE of 2.483926 minutes, a test RMSE of 3.118700 minutes, and a test R² of 0.852853.
+
+These results indicate that the available features contain substantial predictive information regarding actual emergency response time within the evaluated dataset.
+
+Baseline_Expected_Response_Time_min is identified as the most influential predictor, followed by Congestion_Index, Visibility_m, Dispatch_Priority, and Area_Type.
+
+The feature importance results demonstrate that response time prediction relies primarily on a relatively small group of operational, traffic-related, environmental, and geographical characteristics.
+
+Furthermore, Random Forest reduces test MAE by approximately 74.82% compared with the original response time estimate provided in the dataset, demonstrating substantial potential for baseline estimate refinement.
+
+The comparison with RQ1 and RQ2 also reveals that accident occurrence, accident severity, and emergency response time involve different predictive characteristics, although congestion, geographical context, and visibility remain relevant across multiple research objectives.
+
+Therefore, RQ3 can be answered affirmatively within the scope of the synthetic dataset. Machine learning can provide substantially more accurate emergency response time estimates than the original baseline estimate.
+
+Nevertheless, the relatively small performance difference between Random Forest and Ridge Regression, the model's dependence on the baseline estimate, and the presence of larger errors for some extreme response times should be considered.
+
+The findings support the potential use of machine learning for response time estimation, dispatch planning, and delay risk management. However, additional feature ablation analysis, prediction timing verification, uncertainty assessment, and real-world validation would be necessary before operational implementation.
+
+
+
+
+
+
+# 8. RQ4 — Road closure duration
+
+Estimate closure duration at initial incident assessment, assuming collision type and vehicle count are known. Exclude actual response time and final severity because they may not yet be known. MAE is the primary criterion, RMSE is a secondary indicator of large errors. Long closures may be particularly difficult to predict.
+
+```{python}
+closure_features=pre+['Collision_Type','Vehicles_Involved']
+rq4=run_rq('RQ4',acc,closure_features,'Road_Closure_Duration_min','regression')
+```
+
+
+## RQ4 — Road Closure Duration Prediction
+
+### 1. Research Objective
+
+This research question investigates whether road closure duration following a traffic accident can be accurately predicted using vehicle characteristics, collision characteristics, road conditions, geographical information, and other traffic-related variables.
+
+It also examines which features contribute most to road closure duration prediction and whether machine learning models can provide meaningful improvements over a simple statistical baseline.
+
+Unlike RQ1 and RQ2, which focus on accident occurrence and accident severity, RQ4 investigates the operational consequences of traffic accidents. While RQ3 examines emergency response time, RQ4 focuses on the duration of road disruption and the subsequent road recovery process.
+
+The target variable is `Road_Closure_Duration_min`, representing road closure duration in minutes.
+
+Accurate road closure duration estimates may support traffic diversion, congestion management, accident clearance planning, resource allocation, and road recovery decisions.
+
+### 2. Dataset Splitting
+
+The analysis focuses on observations in which traffic accidents have occurred, resulting in a dataset of 8,213 observations.
+
+| Dataset | Observations | Percentage |
+|---|---:|---:|
+| Training Set | 4,890 | 59.54% |
+| Validation Set | 1,658 | 20.19% |
+| Test Set | 1,665 | 20.27% |
+| Total | 8,213 | 100% |
+
+The training set is used for model estimation, the validation set is used for model comparison and selection, and the independent test set is used for final performance evaluation.
+
+### 3. Model Comparison and Selection
+
+Four regression models are evaluated: Dummy Median, Ridge Regression, Random Forest, and Extra Trees.
+
+Mean Absolute Error (MAE) is selected as the primary evaluation metric because it directly measures the average absolute prediction error in minutes.
+
+Road closure duration exhibits a substantially right-skewed distribution, with most accidents associated with relatively short closure periods and a limited number of accidents associated with extremely long closure durations.
+
+Compared with Root Mean Squared Error (RMSE), MAE is less sensitive to extreme prediction errors because it does not square individual deviations.
+
+Nevertheless, RMSE and R-squared (R²) are also reported to evaluate larger prediction errors and overall predictive performance.
+
+#### Validation Performance
+
+| Model | MAE | RMSE | R² |
+|---|---:|---:|---:|
+| Extra Trees | 42.304908 | 76.868584 | 0.678880 |
+| Random Forest | 42.643107 | 76.268150 | 0.683877 |
+| Ridge | 51.444123 | 85.451031 | 0.603170 |
+| Dummy Median | 75.470808 | 140.345606 | -0.070454 |
+
+Extra Trees achieves the lowest validation MAE and is therefore selected as the best-performing model according to the predefined model selection criterion.
+
+However, Random Forest achieves a slightly lower RMSE and a slightly higher R².
+
+| Evaluation Metric | Best Model |
+|---|---|
+| MAE | Extra Trees |
+| RMSE | Random Forest |
+| R² | Random Forest |
+
+These results indicate that Extra Trees provides slightly better average absolute prediction accuracy, whereas Random Forest demonstrates slightly better squared-error performance.
+
+#### Relative MAE Improvement
+
+| Comparison | MAE Reduction |
+|---|---:|
+| Extra Trees vs. Dummy Median | 43.95% |
+| Extra Trees vs. Ridge | 17.77% |
+| Extra Trees vs. Random Forest | 0.79% |
+
+Extra Trees reduces validation MAE by approximately 43.95% compared with Dummy Median, demonstrating that the available predictors contain substantial information regarding road closure duration.
+
+However, the difference between Extra Trees and Random Forest is only approximately 0.338 minutes, equivalent to approximately 20.3 seconds of average absolute prediction error.
+
+Given the overall duration of road closures, this difference is relatively small.
+
+Consequently, although Extra Trees is selected based on validation MAE, Random Forest remains a highly competitive alternative, particularly when greater emphasis is placed on controlling large prediction errors.
+
+Additional repeated validation would be necessary to determine whether the observed performance difference is statistically or operationally meaningful.
+
+#### Nonlinear Model Performance
+
+Both Extra Trees and Random Forest substantially outperform Ridge Regression.
+
+This finding suggests that nonlinear relationships or interactions among accident characteristics may contribute to road closure duration prediction.
+
+For example, the relationship between the number of vehicles involved and road closure duration may vary depending on vehicle type, collision type, or road condition.
+
+Tree-based models can capture such complex relationships through hierarchical decision structures, whereas Ridge Regression primarily models linear relationships unless additional nonlinear or interaction features are explicitly introduced.
+
+Nevertheless, the model comparison alone does not establish which specific nonlinear relationships or interactions are present.
+
+### 4. Best Model Test Performance
+
+Extra Trees is evaluated on the independent test set after being selected using validation MAE.
+
+| Metric | Validation Set | Test Set |
+|---|---:|---:|
+| MAE | 42.304908 | 42.785647 |
+| RMSE | 76.868584 | 79.398244 |
+| R² | 0.678880 | 0.714787 |
+
+The selected model maintains relatively stable performance across the validation and test datasets.
+
+MAE increases slightly from 42.304908 to 42.785647 minutes, while RMSE increases from 76.868584 to 79.398244 minutes.
+
+Meanwhile, R² increases from 0.678880 to 0.714787.
+
+The increase in R² despite slightly higher absolute prediction errors is not necessarily contradictory. R² evaluates prediction errors relative to the variability of the target variable, whereas MAE and RMSE measure errors on the original numerical scale.
+
+Differences in the distribution and variance of road closure duration between the validation and test datasets may therefore produce different movements in these metrics.
+
+#### 4.1 Mean Absolute Error
+
+The test MAE of approximately 42.79 minutes indicates that predicted road closure durations differ from actual closure durations by approximately 42.79 minutes on average.
+
+The operational significance of this error depends on the actual duration of the road closure.
+
+For relatively short closures, an error of approximately 43 minutes may represent a substantial deviation. For closures lasting several hours, the same absolute error may represent a considerably smaller relative deviation.
+
+Therefore, overall MAE should be complemented by error analysis across different road closure duration ranges.
+
+#### 4.2 Root Mean Squared Error
+
+The test RMSE of approximately 79.40 minutes is considerably higher than the test MAE.
+
+The RMSE-to-MAE ratio is approximately 1.86.
+
+| Research Question | Test MAE | Test RMSE | RMSE / MAE |
+|---|---:|---:|---:|
+| RQ3 — Emergency Response Time | 2.48 | 3.12 | 1.26 |
+| RQ4 — Road Closure Duration | 42.79 | 79.40 | 1.86 |
+
+The substantially higher ratio in RQ4 indicates that large prediction errors are more prominent in road closure duration prediction than in emergency response time prediction.
+
+Although the model may provide reasonably informative predictions for many ordinary road closures, a limited number of accidents exhibit substantially larger prediction errors.
+
+#### 4.3 R-squared
+
+The test R² of approximately 0.715 indicates that Extra Trees explains approximately 71.48% of the variation in road closure duration relative to the mean-based reference.
+
+This result demonstrates that the available predictors contain substantial information regarding road closure duration.
+
+However, approximately 28.52% of the observed variation remains unexplained.
+
+Compared with RQ3, which achieves a test R² of approximately 0.853, road closure duration prediction exhibits weaker explanatory performance.
+
+This difference may reflect the greater complexity of accident clearance and road recovery processes, although additional analysis would be required to identify the specific sources of unexplained variation.
+
+### 5. Actual versus Predicted Road Closure Duration
+
+The actual-versus-predicted scatter plot evaluates the relationship between observed road closure durations and the predictions generated by Extra Trees.
+
+The diagonal reference line represents perfect predictions, where predicted closure duration equals actual closure duration.
+
+The scatter plot reveals a clear positive relationship between actual and predicted road closure durations.
+
+Most observations are concentrated within relatively short closure duration ranges, consistent with the right-skewed target distribution identified during exploratory data analysis.
+
+However, the dispersion of predictions increases considerably for longer road closures.
+
+#### 5.1 Prediction Performance for Shorter Road Closures
+
+Many observations with actual closure durations below approximately 200–300 minutes are concentrated relatively close to the diagonal reference line.
+
+This suggests that the model captures important predictive relationships for a substantial proportion of ordinary road closure events.
+
+Nevertheless, several observations within this range still exhibit substantial overprediction or underprediction.
+
+Therefore, relatively strong performance within the central region of the target distribution should not be interpreted as uniformly accurate prediction for every short-duration accident.
+
+#### 5.2 Underprediction of Long Road Closures
+
+Several observations with actual road closure durations exceeding approximately 800 minutes appear substantially below the diagonal reference line.
+
+This indicates that Extra Trees occasionally underestimates long road closure durations.
+
+For some observations, the difference between actual and predicted closure duration appears to reach several hundred minutes.
+
+Such underprediction is particularly important from an operational perspective because unexpectedly prolonged road closures may require extended traffic diversion, additional resource allocation, and revised road recovery plans.
+
+The relatively limited representation of extremely long road closures may partly contribute to this prediction difficulty.
+
+Furthermore, tree-based regression models may exhibit prediction shrinkage toward more commonly observed target values.
+
+However, these explanations remain potential interpretations rather than confirmed mechanisms.
+
+#### 5.3 Overprediction of Road Closure Duration
+
+The scatter plot also contains several observations located substantially above the diagonal reference line.
+
+These observations indicate that the model sometimes predicts longer road closure durations than those actually observed.
+
+Overprediction may result in unnecessarily extended traffic diversion arrangements or inefficient allocation of accident clearance resources.
+
+Consequently, both underprediction and overprediction have potential operational consequences.
+
+#### 5.4 Asymmetric Operational Costs
+
+Underprediction and overprediction may not impose equivalent operational costs.
+
+Underestimating a prolonged road closure could result in inadequate traffic management preparation, whereas overestimating a closure could lead to unnecessary resource allocation or prolonged diversion planning.
+
+MAE assigns equal penalties to prediction errors of the same absolute magnitude regardless of their direction.
+
+If underprediction is considered more costly in a practical traffic management context, asymmetric loss functions or alternative evaluation metrics could be considered.
+
+The current analysis does not quantify these operational costs, so the appropriate penalty structure would require further investigation.
+
+### 6. Residual Analysis
+
+The residual plot evaluates prediction errors across different predicted road closure durations.
+
+Under the conventional residual definition of actual minus predicted values, positive residuals indicate underprediction, whereas negative residuals indicate overprediction.
+
+The plot reveals that residuals are relatively concentrated for shorter predicted closure durations but become substantially more dispersed as predicted closure duration increases.
+
+Several observations exhibit extremely large residuals, including positive residuals exceeding 600 minutes and negative residuals approaching -500 minutes.
+
+These findings demonstrate that the model's overall predictive performance does not eliminate substantial individual prediction failures.
+
+#### 6.1 Heteroscedasticity
+
+Compared with RQ3, the residual plot for RQ4 displays a considerably more pronounced pattern of increasing error variability.
+
+This pattern provides visual evidence of potential heteroscedasticity, meaning that the variability of prediction errors changes across different predicted closure duration ranges.
+
+Shorter predicted closure durations generally exhibit more concentrated residuals, whereas longer predicted closure durations are associated with greater residual dispersion.
+
+Although constant residual variance is not a training requirement for Extra Trees, heterogeneous prediction uncertainty remains important for practical interpretation.
+
+The model may provide relatively reliable estimates for ordinary road closures while exhibiting considerably greater uncertainty for prolonged road disruptions.
+
+Additional grouped residual analysis would be necessary to quantify the extent of this variability.
+
+#### 6.2 Potential Sources of Large Prediction Errors
+
+Several factors may contribute to the observed prediction errors:
+
+- The strongly right-skewed distribution of road closure duration.
+- The relatively limited number of extremely long closure events.
+- Differences in accident clearance complexity.
+- Prediction shrinkage toward commonly observed closure durations.
+- Missing operational variables associated with road recovery.
+
+These factors represent possible explanations rather than confirmed findings.
+
+Further analysis of the original observations and model errors would be necessary to identify the dominant sources of prediction uncertainty.
+
+#### 6.3 Treatment of Extreme Observations
+
+Extremely long road closure durations should not automatically be removed as statistical outliers.
+
+Such observations may represent particularly important accident scenarios from a transportation management perspective.
+
+Removing valid extreme observations could reduce the model's ability to learn the characteristics of prolonged road disruptions and potentially eliminate operationally valuable information.
+
+Extreme observations should only be removed or corrected when there is sufficient evidence that they represent data quality problems or invalid records.
+
+Alternative modeling approaches, target transformations, and duration-specific evaluation may provide more appropriate solutions.
+
+### 7. Feature Importance Analysis
+
+Permutation Importance is applied to Extra Trees to identify the variables that contribute most to road closure duration prediction.
+
+This method evaluates the decrease in predictive performance after randomly shuffling an individual feature while preserving the remaining variables.
+
+#### Most Important Features
+
+| Rank | Feature | Importance | Standard Deviation |
+|---:|---|---:|---:|
+| 1 | Vehicle_Type | 44.311861 | 1.912469 |
+| 2 | Vehicles_Involved | 28.302828 | 0.439179 |
+| 3 | Collision_Type | 14.275530 | 0.842525 |
+| 4 | Road_Condition | 7.013420 | 0.218388 |
+| 5 | Area_Type | 2.037638 | 0.277302 |
+| 6 | Weather | 0.376478 | 0.161077 |
+| 7 | Vehicle_Age_yrs | 0.312592 | 0.147229 |
+| 8 | Intersection_Type | 0.287227 | 0.228236 |
+| 9 | Month_cos | 0.232068 | 0.127182 |
+| 10 | Recorded_Speed_kmh | 0.182144 | 0.003412 |
+| 11 | Visibility_m | 0.091451 | 0.061640 |
+| 12 | Month_sin | 0.078642 | 0.064487 |
+
+The feature importance results reveal a highly concentrated predictive structure.
+
+Vehicle_Type, Vehicles_Involved, and Collision_Type demonstrate substantially greater predictive importance than most other variables.
+
+Road_Condition and Area_Type also provide meaningful predictive information, although their importance scores are considerably lower than those of the three dominant accident-related features.
+
+The exact units of permutation importance depend on the scoring function used in the calculation. If negative MAE is used, the importance scores represent increases in MAE following feature permutation.
+
+#### 7.1 Vehicle Type
+
+Vehicle_Type is identified as the most influential predictor, with a permutation importance score of 44.311861.
+
+Its importance is approximately 1.57 times that of Vehicles_Involved and approximately 3.10 times that of Collision_Type.
+
+Different vehicle types may involve different accident clearance requirements, towing procedures, equipment needs, and road obstruction characteristics.
+
+For example, accidents involving larger vehicles may require more specialized clearance equipment or more complex recovery procedures than accidents involving smaller vehicles.
+
+However, the current feature importance results do not establish which specific vehicle categories are associated with longer road closure durations.
+
+Additional category-specific analysis or partial dependence analysis would be necessary to investigate these relationships.
+
+Vehicle_Type also demonstrates an interesting pattern across the four research questions.
+
+| Research Question | Importance Rank |
+|---|---:|
+| RQ1 — Accident Occurrence | 18 |
+| RQ2 — Accident Severity | 1 |
+| RQ3 — Emergency Response Time | 8 |
+| RQ4 — Road Closure Duration | 1 |
+
+Vehicle_Type is the most influential predictor of both accident severity and road closure duration, while its predictive contribution to accident occurrence and emergency response time is considerably smaller.
+
+This finding suggests that vehicle characteristics may be particularly informative when predicting accident consequences rather than accident occurrence itself.
+
+Nevertheless, these results represent relative predictive importance rather than evidence of causal influence.
+
+#### 7.2 Number of Vehicles Involved
+
+Vehicles_Involved ranks second, with an importance score of 28.302828.
+
+The number of vehicles involved in an accident may influence the complexity of accident clearance, the amount of required towing equipment, the extent of road obstruction, and the resources needed for recovery operations.
+
+Accidents involving multiple vehicles may therefore require different clearance procedures from accidents involving a single vehicle.
+
+The substantial predictive importance of this variable suggests that accident scale provides valuable information regarding road closure duration.
+
+However, the relationship between vehicle count and closure duration may not be strictly linear.
+
+For example, the operational consequences of adding one additional vehicle may differ depending on the existing number of vehicles involved, vehicle characteristics, and collision type.
+
+Additional grouped analysis and interaction analysis would be necessary to investigate these relationships.
+
+#### 7.3 Collision Type
+
+Collision_Type ranks third, with an importance score of 14.275530.
+
+Different collision types may be associated with different levels of vehicle damage, road obstruction, investigation requirements, and accident clearance complexity.
+
+Consequently, collision characteristics may provide valuable information regarding the expected duration of road disruption.
+
+The substantial importance of Collision_Type also helps clarify the intended prediction scenario.
+
+Because collision type and the number of vehicles involved generally become available after an accident occurs, the RQ4 model is more appropriately interpreted as a post-accident road closure duration estimation model rather than a pre-accident forecasting model.
+
+The temporal availability of these predictors should be verified before considering prospective operational implementation.
+
+#### 7.4 Road Condition
+
+Road_Condition ranks fourth, with an importance score of 7.013420.
+
+Road surface conditions may influence accident clearance procedures, vehicle recovery operations, equipment movement, and the time required to restore normal road access.
+
+For example, snow, ice, or standing water may create additional challenges during accident clearance.
+
+Road_Condition exhibits different levels of relative importance across the four research questions.
+
+| Research Question | Importance Rank |
+|---|---:|
+| RQ1 | 5 |
+| RQ2 | 10 |
+| RQ3 | 21 |
+| RQ4 | 4 |
+
+Road condition demonstrates relatively high predictive importance for accident occurrence and road closure duration, while its additional predictive contribution to emergency response time is comparatively limited.
+
+This finding illustrates that different transportation management objectives may depend on different combinations of environmental and operational information.
+
+#### 7.5 Area Type
+
+Area_Type ranks fifth, with an importance score of 2.037638.
+
+Different geographical environments may exhibit differences in road infrastructure, traffic density, accident clearance resource availability, and road recovery capacity.
+
+Urban areas may benefit from greater access to operational resources while simultaneously experiencing more complex traffic conditions. Rural areas may experience lower traffic density but require longer travel distances for specialized recovery equipment.
+
+These competing characteristics suggest that the relationship between geographical context and road closure duration may be complex.
+
+| Research Question | Importance Rank |
+|---|---:|
+| RQ1 | 3 |
+| RQ2 | 5 |
+| RQ3 | 5 |
+| RQ4 | 5 |
+
+Area_Type is the only predictor consistently ranked among the five most important features across all four research questions.
+
+This finding highlights the broad predictive relevance of geographical context across accident occurrence, accident severity, emergency response, and road recovery.
+
+However, the importance rankings do not establish the direction or causal magnitude of geographical effects.
+
+### 8. Low and Negative Feature Importance
+
+Most remaining predictors demonstrate substantially smaller permutation importance scores.
+
+#### Low-Importance Features
+
+| Feature | Importance |
+|---|---:|
+| Weather | 0.376478 |
+| Vehicle_Age_yrs | 0.312592 |
+| Intersection_Type | 0.287227 |
+| Month_cos | 0.232068 |
+| Recorded_Speed_kmh | 0.182144 |
+| Visibility_m | 0.091451 |
+| Month_sin | 0.078642 |
+| Driver_Age | 0.042088 |
+| Speed_Difference | 0.019879 |
+
+The relatively low importance of these variables suggests that their additional predictive contribution is limited once the dominant accident-related and road-related predictors are included.
+
+For example, Weather and Visibility_m may provide information that partially overlaps with Road_Condition.
+
+Similarly, driver and vehicle characteristics may provide limited additional predictive information once collision type and the number of vehicles involved are available.
+
+However, low permutation importance does not necessarily indicate that these variables are universally irrelevant.
+
+Their predictive contribution may depend on the presence of correlated predictors, model structure, and the specific prediction objective.
+
+#### Negative-Importance Features
+
+| Feature | Importance | Standard Deviation |
+|---|---:|---:|
+| Is_Holiday | -0.000518 | 0.000520 |
+| Road_Type | -0.009286 | 0.054164 |
+| Driver_Experience_yrs | -0.018995 | 0.008751 |
+| Hour_cos | -0.028017 | 0.071148 |
+| Hour_sin | -0.088165 | 0.067934 |
+| Speed_Limit_kmh | -0.088297 | 0.017237 |
+| Congestion_Index | -0.164410 | 0.034339 |
+| Time_of_Day | -0.183731 | 0.069321 |
+| Day_of_Week | -0.529088 | 0.222697 |
+
+Negative permutation importance indicates that predictive performance improves slightly after the corresponding feature is randomly shuffled.
+
+Possible explanations include weak predictive signals, redundant information, random noise, or relationships that do not generalize consistently.
+
+The absolute magnitudes of these negative importance scores are relatively small compared with the dominant predictors.
+
+Therefore, these findings should not be interpreted as evidence that the corresponding variables reduce road closure duration.
+
+#### 8.1 Congestion Index Across Research Questions
+
+Congestion_Index provides a particularly interesting comparison across the four research questions.
+
+| Research Question | Importance Rank |
+|---|---:|
+| RQ1 — Accident Occurrence | 1 |
+| RQ2 — Accident Severity | 3 |
+| RQ3 — Emergency Response Time | 2 |
+| RQ4 — Road Closure Duration | 21 |
+
+Congestion_Index demonstrates substantial predictive importance in the first three research questions but exhibits slightly negative permutation importance in RQ4.
+
+One possible interpretation is that traffic congestion is particularly relevant to accident occurrence, accident severity, and emergency vehicle movement.
+
+Once an accident has occurred, however, the duration of road closure may depend more heavily on accident-specific characteristics, including vehicle type, the number of vehicles involved, collision type, and road condition.
+
+Alternatively, the predictive information contained in congestion may overlap with other variables included in the road closure duration model.
+
+These findings illustrate that predictors associated with accident risk and emergency response do not necessarily provide equivalent additional information regarding subsequent road recovery.
+
+Nevertheless, negative permutation importance does not establish that congestion has no relationship with road closure duration.
+
+### 9. Comparison Across RQ1–RQ4
+
+#### 9.1 Best Model Comparison
+
+| Research Question | Best Model | Primary Metric | Test Performance |
+|---|---|---|---:|
+| RQ1 — Accident Occurrence | Logistic Regression | AP | 0.088026 |
+| RQ2 — Accident Severity | Logistic Regression | AP | 0.468522 |
+| RQ3 — Emergency Response Time | Random Forest | MAE | 2.483926 min |
+| RQ4 — Road Closure Duration | Extra Trees | MAE | 42.785647 min |
+
+Logistic Regression achieves the best validation performance for accident occurrence and accident severity prediction.
+
+Random Forest achieves the best validation performance for emergency response time prediction, while Extra Trees achieves the lowest validation MAE for road closure duration prediction.
+
+These results illustrate that different research objectives may benefit from different modeling approaches.
+
+In particular, the substantial improvement of tree-based models over Ridge Regression in RQ4 suggests that flexible nonlinear models may be beneficial for predicting complex accident recovery outcomes.
+
+However, the research questions involve different target variables, sample populations, and evaluation metrics. Their absolute performance scores should therefore not be directly compared as equivalent measures of predictive accuracy.
+
+#### 9.2 Feature Importance Comparison
+
+| Feature | RQ1 Rank | RQ2 Rank | RQ3 Rank | RQ4 Rank |
+|---|---:|---:|---:|---:|
+| Vehicle_Type | 18 | 1 | 8 | 1 |
+| Congestion_Index | 1 | 3 | 2 | 21 |
+| Area_Type | 3 | 5 | 5 | 5 |
+| Road_Condition | 5 | 10 | 21 | 4 |
+| Visibility_m | 6 | 4 | 3 | 11 |
+| Road_Type | 8 | 2 | 22 | 16 |
+| Speed_Limit_kmh | 2 | 9 | 14 | 20 |
+| Recorded_Speed_kmh | 4 | 7 | 23 | 10 |
+| Weather | 9 | 6 | 20 | 6 |
+| Vehicles_Involved | — | — | — | 2 |
+| Collision_Type | — | — | — | 3 |
+| Baseline_Expected_Response_Time_min | — | — | 1 | — |
+| Dispatch_Priority | — | — | 4 | — |
+
+The feature importance results reveal distinct predictive characteristics across the different stages of the traffic accident process.
+
+Traffic operating conditions, particularly congestion and speed limits, are prominent in accident occurrence prediction.
+
+Vehicle and road characteristics demonstrate substantial predictive relevance for accident severity.
+
+Emergency response time prediction relies primarily on baseline response time, congestion, visibility, and dispatch priority.
+
+Road closure duration prediction is dominated by accident-specific characteristics, particularly vehicle type, the number of vehicles involved, and collision type.
+
+Area_Type demonstrates consistently high relative importance across all four research questions, highlighting the broad predictive relevance of geographical context.
+
+Vehicle_Type is particularly influential in predicting accident consequences, whereas Congestion_Index is more prominent in accident occurrence, accident severity, and emergency response prediction.
+
+These findings suggest that different stages of the traffic accident process involve distinct predictive structures.
+
+However, the results should be interpreted as relative predictive associations rather than causal relationships. Differences in model structure, target variables, sample populations, and evaluation metrics limit direct comparisons of absolute feature importance scores.
+
+### 10. Research Limitations and Further Analysis
+
+#### 10.1 Target Distribution and Log Transformation
+
+Road closure duration exhibits a strongly right-skewed distribution, with a limited number of extremely long closure events.
+
+A logarithmic transformation of the target variable could be considered to reduce the influence of extreme observations during model training.
+
+For example, a log-one-plus transformation could be applied before model estimation, followed by an inverse transformation to return predictions to the original minute scale.
+
+Such an approach may improve the modeling of relative differences across closure durations.
+
+However, logarithmic transformation does not necessarily improve MAE on the original scale and may further underestimate extremely long road closures.
+
+Therefore, transformed and untransformed models should be compared using the same validation dataset and evaluation criteria.
+
+#### 10.2 Duration-Specific Error Analysis
+
+The residual plot indicates that prediction uncertainty varies substantially across road closure duration ranges.
+
+Additional evaluation could be conducted using the following proposed duration categories.
+
+| Road Closure Duration | Proposed Category |
+|---|---|
+| Below 60 minutes | Short Closure |
+| 60 to below 180 minutes | Moderate Closure |
+| 180 to below 360 minutes | Extended Closure |
+| 360 to below 720 minutes | Long Closure |
+| 720 minutes or more | Extreme Closure |
+
+For each duration category, MAE, RMSE, mean residual, underprediction rate, and sample size could be calculated.
+
+This analysis would provide a more detailed understanding of model reliability and help identify the accident scenarios in which prediction improvements are most necessary.
+
+These categories are proposed analytical groupings rather than predefined classifications established by the dataset.
+
+#### 10.3 Prediction Intervals and Quantile Regression
+
+The current Extra Trees model provides point predictions but does not directly quantify prediction uncertainty.
+
+Given the substantial residual dispersion observed for prolonged road closures, prediction intervals may provide additional operational value.
+
+Quantile regression or other uncertainty estimation approaches could be considered to generate lower, central, and upper estimates of expected road closure duration.
+
+Such information may help traffic management personnel prepare for both typical and prolonged road disruption scenarios.
+
+The reliability and coverage of any proposed prediction intervals would require independent validation.
+
+#### 10.4 Reduced-Feature and Ablation Analysis
+
+The feature importance results indicate that road closure duration prediction relies heavily on a relatively small subset of predictors.
+
+Additional models could be evaluated using different feature configurations:
+
+- A full-feature model containing all 23 predictors.
+- A reduced-feature model containing the five most important predictors.
+- An accident-characteristics model containing Vehicle_Type, Vehicles_Involved, and Collision_Type.
+- A pre-accident model containing only variables available before an accident occurs.
+
+These comparisons would help determine whether similar predictive performance can be achieved with fewer variables and whether accident-specific information provides substantial improvements over general traffic and environmental characteristics.
+
+The reduced-feature models have not yet been evaluated, so their predictive performance cannot be established from the current results.
+
+#### 10.5 Accident Severity and Prediction Timing
+
+Exploratory data analysis reveals substantial differences in road closure duration across accident severity categories.
+
+However, Accident_Severity is not included in the reported RQ4 feature importance results.
+
+The appropriateness of including accident severity depends on when the prediction is intended to be generated.
+
+If accident severity is reliably available before the road closure duration prediction is produced, it may provide valuable additional information.
+
+However, if the final severity classification is determined after accident investigation or recovery operations, its inclusion could introduce data leakage.
+
+Similarly, Vehicles_Involved and Collision_Type must be available at the intended prediction time.
+
+Therefore, predictor availability and the underlying data generation process should be verified before interpreting the model as a prospective operational prediction system.
+
+#### 10.6 Synthetic Data Limitations
+
+Because the dataset is synthetically generated, the identified predictive relationships may partly reflect assumptions incorporated into the underlying simulation mechanism.
+
+Vehicle type, vehicle count, collision type, and road condition may have been used directly or indirectly to generate road closure duration.
+
+If this is the case, the model's predictive performance may partly reflect its ability to recover the synthetic data generation rules.
+
+However, the underlying generation formula has not been established from the available results.
+
+External validation using real-world traffic accident and road recovery records would therefore be necessary before considering practical deployment.
+
+### 11. Conclusion
+
+Extra Trees is selected as the best-performing model for road closure duration prediction based on validation MAE.
+
+The model achieves a validation MAE of 42.304908 minutes, a test MAE of 42.785647 minutes, a test RMSE of 79.398244 minutes, and a test R² of 0.714787.
+
+Compared with Dummy Median, Extra Trees reduces validation MAE by approximately 43.95%, demonstrating that the available predictors contain substantial information regarding road closure duration.
+
+However, Random Forest achieves slightly better validation RMSE and R², while the difference in validation MAE between the two models is relatively small.
+
+Vehicle_Type is identified as the most influential predictor, followed by Vehicles_Involved, Collision_Type, Road_Condition, and Area_Type.
+
+These findings indicate that road closure duration prediction relies primarily on accident-specific characteristics, supplemented by road conditions and geographical context.
+
+The comparison across RQ1–RQ4 further demonstrates that accident occurrence, accident severity, emergency response, and road recovery involve distinct predictive structures.
+
+Vehicle characteristics are particularly important for accident severity and road closure duration, whereas congestion demonstrates greater predictive relevance for accident occurrence and emergency response. Geographical context remains consistently informative across all four research objectives.
+
+Nevertheless, the actual-versus-predicted and residual plots reveal substantial prediction uncertainty for prolonged road closures. Several observations exhibit prediction errors of several hundred minutes, and residual variability increases considerably for longer predicted closure durations.
+
+Therefore, RQ4 can be answered affirmatively within the scope of the synthetic dataset, although with important qualifications.
+
+Machine learning provides meaningful improvements in road closure duration prediction, but the current model remains insufficiently reliable for some extreme closure events.
+
+The findings support the potential use of machine learning as a decision-support tool for road recovery estimation, traffic diversion, accident clearance planning, and operational resource allocation.
+
+Further duration-specific error analysis, feature ablation, uncertainty estimation, prediction timing verification, and real-world validation would be necessary before operational implementation.
+
+
+
+
+
+
+# 9. RQ5 — Traffic risk profiles
+
+Cluster pre-accident characteristics without using accident outcomes. Use a reproducible sample of 15,000 records for fitting and a fixed 2,000-record subset for silhouette evaluation. Standardize numeric features and one-hot encode categorical variables; Euclidean distances depend on this representation and may emphasize correlated features. Avoid redundant time and speed representations in clustering. Evaluate k=2–10 using both inertia and silhouette. The elbow is estimated by maximum perpendicular distance from the normalized inertia curve to its endpoint chord. Choose the highest silhouette within one k of the elbow, preferring smaller k on ties; if the elbow is weak or silhouette is low, report that the structure is uncertain rather than claiming natural clusters.
+
+```{python}
+cluster_features=['Hour_sin','Hour_cos','Month_sin','Month_cos','Is_Holiday','Area_Type','Road_Type',
+                  'Intersection_Type','Weather','Road_Condition','Visibility_m','Congestion_Index',
+                  'Vehicle_Type','Driver_Age','Driver_Experience_yrs','Vehicle_Age_yrs','Speed_Limit_kmh','Speed_Difference']
+cluster_sample=df.sample(min(15000,len(df)),random_state=SEED)
+cluster_prep=prep(cluster_sample[cluster_features])
+Z=cluster_prep.fit_transform(cluster_sample[cluster_features])
+rng=np.random.default_rng(SEED)
+idx=rng.choice(Z.shape[0],min(2000,Z.shape[0]),replace=False)
+ks=np.arange(2,11); rows=[]; cluster_models={}
+for k in ks:
+    km=KMeans(n_clusters=int(k),n_init=10,random_state=SEED)
+    labels=km.fit_predict(Z); cluster_models[k]=km
+    rows.append({'k':k,'inertia':km.inertia_,'silhouette':silhouette_score(Z[idx],labels[idx])})
+quality=pd.DataFrame(rows)
+x=(ks-ks.min())/(ks.max()-ks.min())
+y=(quality.inertia-quality.inertia.min())/(quality.inertia.max()-quality.inertia.min())
+distance=(1-x-y)/np.sqrt(2)
+elbow=int(ks[np.argmax(distance)])
+chosen=int(quality.loc[quality.k.sub(elbow).abs().le(1)].sort_values(['silhouette','k'],ascending=[False,True]).iloc[0].k)
+for metric in ['inertia','silhouette']:
+    plt.plot(quality.k,quality[metric],marker='o'); plt.axvline(elbow,ls='--',label='Estimated elbow'); plt.axvline(chosen,ls=':',label='Selected k'); plt.xticks(ks); plt.xlabel('k'); plt.ylabel(metric); plt.legend(); plt.show()
+display(quality)
+print('Elbow:',elbow,'Selected k:',chosen,'Elbow strength:',float(distance.max()))
+if distance.max()<.05 or quality.loc[quality.k.eq(chosen),'silhouette'].iloc[0]<.25:
+    print('Weak cluster structure: treat profiles as exploratory segmentation, not natural groups.')
+cluster_model=cluster_models[chosen]
+df['Cluster']=cluster_model.predict(cluster_prep.transform(df[cluster_features]))
+df['Severe_or_Fatal']=df.Accident_Severity.isin(['severe','fatal']).astype(int)
+profile=df.groupby('Cluster').agg(records=('Record_ID','size'),accidents=('Accident_Occurred','sum'),accident_rate=('Accident_Occurred','mean'),severe_fatal=('Severe_or_Fatal','sum'))
+profile['severe_rate_given_accident']=profile.severe_fatal/profile.accidents.replace(0,np.nan)
+display(profile)
+for c in ['accident_rate','severe_rate_given_accident']:
+    (100*profile[c]).plot.bar(title=c,ylabel='Percent'); plt.tight_layout(); plt.show()
+num=[c for c in cluster_features if pd.api.types.is_numeric_dtype(df[c])]
+means=df.groupby('Cluster')[num].mean()
+standardized=(means-df[num].mean())/df[num].std().replace(0,np.nan)
+plt.figure(figsize=(12,4)); plt.imshow(standardized,aspect='auto',cmap='coolwarm'); plt.colorbar(label='Standard deviations from overall mean'); plt.xticks(range(len(num)),num,rotation=70,ha='right'); plt.yticks(range(len(means)),means.index); plt.tight_layout(); plt.show()
+for c in ['Area_Type','Road_Type','Weather','Vehicle_Type']:
+    display(pd.crosstab(df.Cluster,df[c],normalize='index').round(3))
+```
+
+
+## RQ5 — Traffic Risk Segmentation Using Clustering
+
+### 1. Research Objective
+
+This research question investigates whether traffic observations can be segmented into distinct groups based on traffic conditions, road characteristics, environmental factors, temporal information, vehicle characteristics, and driver characteristics.
+
+The analysis further examines whether the resulting clusters exhibit different accident occurrence rates and accident severity profiles.
+
+Unlike RQ1–RQ4, which apply supervised learning to predict specific outcomes, RQ5 uses unsupervised learning to identify recurring traffic scenarios and investigate their associated safety risks.
+
+The primary objectives are to:
+
+- Identify meaningful traffic segments using clustering.
+- Determine an appropriate number of clusters.
+- Examine the characteristics of each cluster.
+- Compare accident occurrence and conditional accident severity across clusters.
+- Identify potential priorities for traffic safety and operational management.
+
+A particularly important objective is to determine whether clusters with higher accident occurrence rates also exhibit higher severe or fatal accident rates.
+
+### 2. Optimal Number of Clusters
+
+Both the Elbow Method and Silhouette Score are used to evaluate clustering solutions with different numbers of clusters.
+
+The Elbow Method measures improvements in within-cluster compactness, whereas Silhouette Score evaluates both within-cluster cohesion and between-cluster separation.
+
+Using both methods provides a more balanced basis for cluster selection than relying exclusively on either metric.
+
+#### 2.1 Clustering Evaluation Results
+
+| k | Inertia | Silhouette Score |
+|---:|---:|---:|
+| 2 | 215925.800903 | 0.102460 |
+| 3 | 201455.312763 | 0.113725 |
+| 4 | 190281.927627 | 0.108050 |
+| 5 | 179895.802035 | 0.110370 |
+| 6 | 169909.417225 | 0.090469 |
+| 7 | 162992.640806 | 0.087852 |
+| 8 | 159187.734767 | 0.081038 |
+| 9 | 155684.010864 | 0.076381 |
+| 10 | 152005.532108 | 0.081937 |
+
+#### 2.2 Elbow Method
+
+The Elbow Method identifies an estimated elbow at k = 6.
+
+Inertia decreases substantially as the number of clusters increases from two to six. Beyond six clusters, the marginal improvements in within-cluster compactness generally become smaller.
+
+However, the elbow plot does not exhibit a particularly sharp turning point.
+
+The reported elbow strength is approximately 0.155495, and the clustering output identifies the overall cluster structure as weak.
+
+These findings suggest that the dataset may not contain a clearly defined natural number of clusters.
+
+The interpretation of elbow strength also depends on the specific calculation implemented in the analysis, as it is not a universally standardized clustering evaluation metric.
+
+#### 2.3 Silhouette Score
+
+The highest Silhouette Score is obtained at k = 3, with a value of 0.113725.
+
+The second-highest score is obtained at k = 5, with a value of 0.110370.
+
+When the number of clusters increases from five to six, the Silhouette Score decreases substantially to 0.090469.
+
+Although increasing k improves within-cluster compactness, the reduction in Silhouette Score suggests that additional clusters may introduce greater overlap or weaker separation between groups.
+
+Furthermore, all evaluated Silhouette Scores are relatively low, indicating substantial overlap among the resulting clusters.
+
+#### 2.4 Final Cluster Selection
+
+| Evaluation Criterion | Result |
+|---|---|
+| Estimated Elbow | k = 6 |
+| Highest Silhouette Score | k = 3 |
+| Selected Number of Clusters | k = 5 |
+| Selected Inertia | 179895.802035 |
+| Selected Silhouette Score | 0.110370 |
+| Elbow Strength | 0.155495 |
+
+Five clusters are selected as a compromise between within-cluster compactness, between-cluster separation, and practical interpretability.
+
+Compared with k = 3, the five-cluster solution reduces inertia by approximately 10.71%, while the Silhouette Score decreases by only 0.003355.
+
+In contrast, increasing the number of clusters from five to six reduces the Silhouette Score by approximately 18.03%.
+
+The five-cluster solution therefore provides a more detailed segmentation than the three-cluster solution without experiencing the substantial deterioration in cluster separation observed at k = 6.
+
+Nevertheless, k = 5 should not be interpreted as the uniquely optimal number of clusters.
+
+Given the relatively low Silhouette Score and weak elbow structure, the resulting clusters are more appropriately interpreted as exploratory traffic segments rather than clearly separated natural groups.
+
+### 3. Cluster Size and Overall Risk Distribution
+
+The five clusters contain a total of 199,403 traffic observations, including 8,213 accidents and 496 severe or fatal accidents.
+
+The overall accident occurrence rate is approximately 4.12%, while approximately 6.04% of observed accidents are classified as severe or fatal.
+
+| Cluster | Records | Share of Records | Accidents | Severe/Fatal Accidents |
+|---|---:|---:|---:|---:|
+| Cluster 0 | 32,793 | 16.45% | 602 | 61 |
+| Cluster 1 | 31,192 | 15.64% | 2,753 | 153 |
+| Cluster 2 | 74,218 | 37.22% | 2,189 | 167 |
+| Cluster 3 | 54,795 | 27.48% | 2,468 | 104 |
+| Cluster 4 | 6,405 | 3.21% | 201 | 11 |
+| Total | 199,403 | 100% | 8,213 | 496 |
+
+Cluster 2 is the largest segment, representing approximately 37.22% of all observations.
+
+Cluster 4 is the smallest segment, representing approximately 3.21% of the dataset.
+
+Although cluster sizes differ substantially, K-Means does not require equally sized clusters.
+
+However, the relatively small number of severe or fatal accidents in Cluster 4 should be considered when interpreting its severity-related statistics.
+
+### 4. Accident Occurrence and Accident Severity
+
+#### 4.1 Accident Occurrence Rate
+
+| Cluster | Accident Rate | Relative to Overall Rate |
+|---|---:|---:|
+| Cluster 0 | 1.84% | 0.45× |
+| Cluster 1 | 8.83% | 2.14× |
+| Cluster 2 | 2.95% | 0.72× |
+| Cluster 3 | 4.50% | 1.09× |
+| Cluster 4 | 3.14% | 0.76× |
+| Overall | 4.12% | 1.00× |
+
+Cluster 1 exhibits the highest accident occurrence rate at approximately 8.83%, more than twice the overall accident rate.
+
+Cluster 3 exhibits the second-highest accident rate at approximately 4.50%.
+
+In contrast, Cluster 0 demonstrates the lowest accident occurrence rate at approximately 1.84%.
+
+The accident occurrence rate of Cluster 1 is approximately 4.81 times that of Cluster 0.
+
+These differences indicate that the clustering solution identifies traffic segments with substantially different observed accident frequencies, despite the relatively weak overall cluster separation.
+
+#### 4.2 Conditional Severe/Fatal Accident Rate
+
+The conditional severe or fatal accident rate measures the proportion of accidents classified as severe or fatal within each cluster.
+
+| Cluster | Severe/Fatal Rate Given Accident |
+|---|---:|
+| Cluster 0 | 10.13% |
+| Cluster 1 | 5.56% |
+| Cluster 2 | 7.63% |
+| Cluster 3 | 4.21% |
+| Cluster 4 | 5.47% |
+| Overall | 6.04% |
+
+Cluster 0 exhibits the highest conditional severe or fatal accident rate, despite having the lowest accident occurrence rate.
+
+Cluster 2 also demonstrates an above-average conditional severity rate.
+
+Conversely, Cluster 3 exhibits the lowest conditional severe or fatal accident rate, despite having the second-highest accident occurrence rate.
+
+These findings indicate that accident occurrence and accident severity represent distinct dimensions of transportation safety risk.
+
+A traffic environment associated with frequent accidents does not necessarily exhibit the highest probability of severe consequences once an accident occurs.
+
+#### 4.3 Dual-Dimensional Risk Classification
+
+Using the overall accident rate and overall conditional severe or fatal accident rate as descriptive reference points, the clusters can be classified into different risk categories.
+
+| Risk Category | Clusters |
+|---|---|
+| High Accident Frequency and High Conditional Severity | None |
+| High Accident Frequency and Low Conditional Severity | Clusters 1 and 3 |
+| Low Accident Frequency and High Conditional Severity | Clusters 0 and 2 |
+| Low Accident Frequency and Low Conditional Severity | Cluster 4 |
+
+These classifications are relative to the dataset-wide averages and should not be interpreted as externally validated traffic safety thresholds.
+
+The results demonstrate that relying exclusively on accident occurrence rates may overlook traffic segments associated with relatively severe accident consequences.
+
+Similarly, relying exclusively on conditional severity may underestimate the overall accident burden of high-frequency accident segments.
+
+### 5. Unconditional Severe/Fatal Accident Risk
+
+To integrate accident occurrence and conditional severity, an additional risk measure is calculated from the reported cluster statistics.
+
+The unconditional severe or fatal accident rate represents the proportion of all traffic observations that result in severe or fatal accidents.
+
+It is calculated as:
+
+Unconditional Severe/Fatal Rate = Accident Rate × Severe/Fatal Rate Given Accident
+
+| Cluster | Accident Rate | Conditional Severe Rate | Unconditional Severe Rate |
+|---|---:|---:|---:|
+| Cluster 0 | 1.8358% | 10.1329% | 0.1860% |
+| Cluster 1 | 8.8260% | 5.5576% | 0.4905% |
+| Cluster 2 | 2.9494% | 7.6291% | 0.2250% |
+| Cluster 3 | 4.5041% | 4.2139% | 0.1898% |
+| Cluster 4 | 3.1382% | 5.4726% | 0.1717% |
+| Overall | 4.1188% | 6.0392% | 0.2487% |
+
+Cluster 1 exhibits the highest unconditional severe or fatal accident rate at approximately 0.4905%.
+
+Although its conditional severity rate is below the overall average, its substantially higher accident occurrence rate results in the highest combined severe accident risk.
+
+Conversely, Cluster 0 exhibits the highest conditional severity rate but a comparatively low unconditional severe accident rate because accidents occur less frequently within this segment.
+
+This distinction demonstrates the importance of selecting risk measures that correspond to specific transportation safety objectives.
+
+#### 5.1 Overall Accident Burden
+
+| Cluster | Share of All Records | Share of All Accidents | Share of Severe/Fatal Accidents |
+|---|---:|---:|---:|
+| Cluster 0 | 16.45% | 7.33% | 12.30% |
+| Cluster 1 | 15.64% | 33.52% | 30.85% |
+| Cluster 2 | 37.22% | 26.65% | 33.67% |
+| Cluster 3 | 27.48% | 30.05% | 20.97% |
+| Cluster 4 | 3.21% | 2.45% | 2.22% |
+
+Cluster 1 accounts for only approximately 15.64% of all traffic observations but contributes approximately 33.52% of all accidents.
+
+Cluster 2 contributes the largest number of severe or fatal accidents, with 167 observations, despite having a relatively low accident occurrence rate.
+
+Its substantial overall accident burden is partly attributable to its large segment size.
+
+Therefore, individual risk rates and aggregate accident counts should be evaluated separately.
+
+| Management Objective | Priority Cluster |
+|---|---|
+| Reduce Accident Occurrence Rate | Cluster 1 |
+| Reduce Conditional Accident Severity | Cluster 0 |
+| Reduce Unconditional Severe Accident Risk | Cluster 1 |
+| Reduce Total Severe/Fatal Accident Count | Cluster 2 |
+| Reduce Total Accident Count | Cluster 1 |
+
+Different traffic safety objectives may consequently require different intervention priorities.
+
+### 6. Numerical and Categorical Feature Profiles
+
+#### 6.1 Numerical Feature Heatmap
+
+The numerical feature heatmap illustrates standardized differences between cluster-specific feature means and overall dataset means.
+
+Positive standardized values indicate above-average feature values, while negative values indicate below-average feature values.
+
+The most prominent differences are observed in congestion, visibility, speed limits, holiday status, and selected temporal features.
+
+| Feature | Main Observed Pattern |
+|---|---|
+| Hour_cos | Relatively high in Cluster 0 |
+| Is_Holiday | Substantially higher in Cluster 4 |
+| Visibility_m | Higher in Cluster 2 and lower in Cluster 3 |
+| Congestion_Index | Higher in Cluster 1 and lower in Cluster 0 |
+| Speed_Limit_kmh | Substantially higher in Cluster 1 |
+| Speed_Difference | Substantially lower in Cluster 1 |
+| Driver_Age | Limited differences across clusters |
+| Driver_Experience_yrs | Limited differences across clusters |
+| Vehicle_Age_yrs | Limited differences across clusters |
+
+The heatmap suggests that traffic operating conditions and environmental characteristics provide more visible cluster differentiation than driver age, driver experience, and vehicle age.
+
+However, cyclically encoded variables such as Hour_sin, Hour_cos, Month_sin, and Month_cos require careful interpretation.
+
+Higher values of these variables do not directly indicate later hours or later months. Original temporal distributions should be examined to establish meaningful time-related cluster profiles.
+
+Additionally, the exceptionally high standardized value of Is_Holiday in Cluster 4 expands the heatmap's color range, potentially obscuring smaller but meaningful differences among other numerical features.
+
+An additional heatmap excluding Is_Holiday from the visualization could improve interpretability without removing the variable from the underlying clustering model.
+
+#### 6.2 Road Type Distribution
+
+| Cluster | Arterial | Collector | Interstate | Local |
+|---|---:|---:|---:|---:|
+| Cluster 0 | 33.4% | 19.5% | 16.9% | 30.2% |
+| Cluster 1 | 0.0% | 0.0% | 100.0% | 0.0% |
+| Cluster 2 | 41.9% | 22.4% | 0.0% | 35.6% |
+| Cluster 3 | 42.2% | 22.1% | 0.0% | 35.7% |
+| Cluster 4 | 34.5% | 17.6% | 18.5% | 29.5% |
+
+Road type provides a particularly clear distinction between Cluster 1 and the remaining clusters.
+
+Cluster 1 consists entirely of interstate traffic observations, whereas Clusters 2 and 3 contain no interstate observations.
+
+Clusters 0 and 4 exhibit more heterogeneous road type distributions.
+
+#### 6.3 Weather Distribution
+
+| Cluster | Clear | Fog | Rain | Snow |
+|---|---:|---:|---:|---:|
+| Cluster 0 | 60.3% | 8.8% | 21.4% | 9.5% |
+| Cluster 1 | 57.5% | 8.6% | 21.9% | 12.0% |
+| Cluster 2 | 98.9% | 0.6% | 0.5% | 0.0% |
+| Cluster 3 | 0.5% | 20.2% | 51.7% | 27.6% |
+| Cluster 4 | 53.6% | 9.7% | 20.9% | 15.8% |
+
+Weather provides another major source of cluster differentiation.
+
+Cluster 2 is almost entirely composed of clear-weather traffic observations, whereas Cluster 3 is dominated by adverse weather conditions, particularly rain and snow.
+
+The remaining clusters exhibit more mixed weather distributions.
+
+#### 6.4 Area Type and Vehicle Type
+
+Area_Type demonstrates moderate differences across clusters, although the distributions are considerably less distinctive than those of Road_Type and Weather.
+
+Vehicle_Type exhibits relatively similar distributions across all five clusters.
+
+Sedans and SUVs consistently represent the majority of observations, while buses, motorcycles, and trucks account for smaller proportions.
+
+These findings suggest that the clustering solution primarily differentiates traffic environments rather than distinct vehicle or driver populations.
+
+### 7. Detailed Cluster Interpretation
+
+The following cluster names are descriptive labels assigned according to the observed feature profiles rather than predefined categories in the original dataset.
+
+#### 7.1 Cluster 0 — Low-Congestion, Low-Frequency but High-Severity Traffic
+
+| Indicator | Value |
+|---|---:|
+| Records | 32,793 |
+| Share of Records | 16.45% |
+| Accidents | 602 |
+| Accident Rate | 1.84% |
+| Severe/Fatal Accidents | 61 |
+| Conditional Severe/Fatal Rate | 10.13% |
+| Unconditional Severe/Fatal Rate | 0.1860% |
+
+**Key Characteristics**
+
+- Substantially below-average congestion.
+- Relatively high Hour_cos values.
+- Mixed road type distribution.
+- Clear weather accounts for 60.3% of observations.
+- The lowest accident occurrence rate.
+- The highest conditional severe or fatal accident rate.
+
+Cluster 0 represents a traffic segment characterized by relatively low congestion and infrequent accidents.
+
+However, accidents occurring within this segment exhibit a comparatively high probability of severe or fatal consequences.
+
+Its accident occurrence rate is less than half the overall accident rate, whereas its conditional severe or fatal accident rate is approximately 1.68 times the overall average.
+
+One possible explanation is that less congested traffic environments may permit greater freedom of vehicle movement, potentially affecting collision consequences.
+
+Nevertheless, the available cluster profiles do not establish that higher travel speeds or collision speeds explain the observed severity pattern.
+
+The relatively high Hour_cos value may also indicate distinctive temporal characteristics, although the original hourly distribution would be necessary to identify specific time periods.
+
+**Management Implications**
+
+Traffic safety strategies for this segment may benefit from investigating accident consequence mitigation, speed management, road protection measures, and severe accident prevention.
+
+The observed low accident frequency should not be interpreted as evidence that severe accident prevention is unnecessary.
+
+#### 7.2 Cluster 1 — Interstate and High-Frequency Accident Traffic
+
+| Indicator | Value |
+|---|---:|
+| Records | 31,192 |
+| Share of Records | 15.64% |
+| Accidents | 2,753 |
+| Accident Rate | 8.83% |
+| Severe/Fatal Accidents | 153 |
+| Conditional Severe/Fatal Rate | 5.56% |
+| Unconditional Severe/Fatal Rate | 0.4905% |
+
+**Key Characteristics**
+
+- Interstate roads account for 100% of observations.
+- Substantially above-average speed limits.
+- Above-average congestion.
+- Relatively low Speed_Difference values.
+- The highest accident occurrence rate.
+- The highest unconditional severe or fatal accident rate.
+
+Cluster 1 represents the most clearly road-type-defined traffic segment.
+
+All observations within this cluster occur on interstate roads.
+
+This finding is consistent with the exploratory data analysis, in which interstate roads exhibit a higher accident occurrence rate than other road categories.
+
+Cluster 1 also demonstrates relatively high congestion and speed limits, corresponding to the two most influential predictors identified in RQ1.
+
+Although its conditional severe or fatal accident rate is below the overall average, its substantially higher accident occurrence rate results in the highest unconditional severe accident risk.
+
+Furthermore, Cluster 1 accounts for approximately one-third of all observed accidents despite representing less than one-sixth of all traffic records.
+
+**Management Implications**
+
+Cluster 1 represents a potential priority for accident prevention, interstate traffic monitoring, congestion management, and traffic flow optimization.
+
+Reducing accident occurrence within this segment may also contribute to reducing the overall severe accident burden.
+
+However, the effectiveness of specific interventions cannot be established from the clustering results alone.
+
+#### 7.3 Cluster 2 — Clear-Weather, Non-Interstate Traffic
+
+| Indicator | Value |
+|---|---:|
+| Records | 74,218 |
+| Share of Records | 37.22% |
+| Accidents | 2,189 |
+| Accident Rate | 2.95% |
+| Severe/Fatal Accidents | 167 |
+| Conditional Severe/Fatal Rate | 7.63% |
+| Unconditional Severe/Fatal Rate | 0.2250% |
+
+**Key Characteristics**
+
+- Clear weather accounts for 98.9% of observations.
+- No interstate traffic observations.
+- Relatively high visibility.
+- Arterial, collector, and local roads dominate.
+- The largest cluster by observation count.
+- Below-average accident occurrence rate.
+- Above-average conditional severe or fatal accident rate.
+
+Cluster 2 represents predominantly clear-weather traffic conditions on non-interstate roads.
+
+Although this segment exhibits a relatively low accident occurrence rate, its conditional severe or fatal accident rate is above the overall average.
+
+This finding indicates that favorable weather and visibility conditions do not necessarily correspond to less severe consequences once an accident occurs.
+
+Furthermore, Cluster 2 contains the largest number of traffic observations and contributes the largest absolute number of severe or fatal accidents.
+
+Its substantial severe accident burden demonstrates the importance of considering segment size in addition to individual accident risk.
+
+**Management Implications**
+
+Traffic safety management should not exclusively focus on adverse weather or high-frequency accident environments.
+
+Common traffic scenarios with relatively low individual accident rates may still generate substantial aggregate accident burdens because of their large observation volumes.
+
+#### 7.4 Cluster 3 — Adverse-Weather, Low-Visibility Traffic
+
+| Indicator | Value |
+|---|---:|
+| Records | 54,795 |
+| Share of Records | 27.48% |
+| Accidents | 2,468 |
+| Accident Rate | 4.50% |
+| Severe/Fatal Accidents | 104 |
+| Conditional Severe/Fatal Rate | 4.21% |
+| Unconditional Severe/Fatal Rate | 0.1898% |
+
+**Key Characteristics**
+
+- Rain accounts for 51.7% of observations.
+- Snow accounts for 27.6%.
+- Fog accounts for 20.2%.
+- Adverse weather accounts for approximately 99.5%.
+- No interstate traffic observations.
+- Substantially below-average visibility.
+- The second-highest accident occurrence rate.
+- The lowest conditional severe or fatal accident rate.
+
+Cluster 3 represents adverse-weather traffic environments characterized by reduced visibility and non-interstate road conditions.
+
+Its above-average accident occurrence rate is consistent with the exploratory findings that adverse weather and unfavorable road conditions are associated with higher observed accident frequencies.
+
+However, Cluster 3 exhibits the lowest conditional severe or fatal accident rate.
+
+One possible explanation is that drivers may adapt their behavior to adverse weather by reducing travel speeds or increasing following distances.
+
+Such behavioral adaptations could potentially influence accident consequences.
+
+Nevertheless, the current clustering analysis does not directly measure these behavioral mechanisms or establish their causal effects.
+
+**Management Implications**
+
+Cluster 3 may provide a useful basis for investigating weather-related accident prevention, visibility management, road maintenance, snow removal, and adverse-weather traffic warnings.
+
+Its relatively low conditional severity rate should not obscure its substantial overall accident frequency.
+
+#### 7.5 Cluster 4 — Holiday-Dominated Traffic
+
+| Indicator | Value |
+|---|---:|
+| Records | 6,405 |
+| Share of Records | 3.21% |
+| Accidents | 201 |
+| Accident Rate | 3.14% |
+| Severe/Fatal Accidents | 11 |
+| Conditional Severe/Fatal Rate | 5.47% |
+| Unconditional Severe/Fatal Rate | 0.1717% |
+
+**Key Characteristics**
+
+- Substantially above-average Is_Holiday values.
+- Relatively low congestion.
+- Mixed road type and weather distributions.
+- The smallest cluster.
+- Below-average accident occurrence rate.
+- Below-average conditional severe or fatal accident rate.
+
+Cluster 4 is distinguished primarily by its exceptionally high standardized holiday indicator.
+
+This finding suggests that holiday-related characteristics play an important role in the formation of this segment.
+
+However, the exact proportion of holiday observations is not provided in the reported categorical profiles. Therefore, the cluster should be described as holiday-dominated rather than exclusively composed of holiday traffic.
+
+An important methodological consideration is the potential influence of standardizing rare binary variables.
+
+When a binary feature has a relatively low positive prevalence, standardization may assign large numerical values to positive observations.
+
+Because K-Means relies on Euclidean distance, such a feature may disproportionately influence cluster formation.
+
+Consequently, Cluster 4 may reflect both meaningful holiday-related traffic characteristics and the influence of feature scaling.
+
+**Management Implications**
+
+This segment may support exploratory analysis of holiday traffic patterns.
+
+However, the relatively small number of severe or fatal accidents limits the reliability of its conditional severity estimates.
+
+Sensitivity analysis involving alternative holiday feature weights would help determine whether the segment remains stable under different preprocessing configurations.
+
+### 8. Comparative Analysis Between Clusters 2 and 3
+
+Clusters 2 and 3 provide a particularly informative comparison because they exhibit highly similar road type, area type, and vehicle type distributions but substantially different weather conditions.
+
+| Characteristic | Cluster 2 | Cluster 3 |
+|---|---:|---:|
+| Rural | 16.6% | 17.5% |
+| Suburban | 40.3% | 39.8% |
+| Urban | 43.1% | 42.8% |
+| Arterial | 41.9% | 42.2% |
+| Collector | 22.4% | 22.1% |
+| Interstate | 0.0% | 0.0% |
+| Local | 35.6% | 35.7% |
+| Sedan | 44.5% | 44.5% |
+| SUV | 37.6% | 37.8% |
+| Clear Weather | 98.9% | 0.5% |
+| Accident Rate | 2.95% | 4.50% |
+| Conditional Severe/Fatal Rate | 7.63% | 4.21% |
+| Unconditional Severe/Fatal Rate | 0.2250% | 0.1898% |
+
+Cluster 3 exhibits an accident occurrence rate approximately 52.71% higher than that of Cluster 2.
+
+Conversely, the conditional severe or fatal accident rate of Cluster 2 is approximately 1.81 times that of Cluster 3.
+
+These findings suggest that accident frequency and conditional accident severity may exhibit different relationships with environmental conditions.
+
+Although adverse weather is associated with a higher observed accident occurrence rate in this comparison, the clear-weather segment exhibits a higher conditional severe accident rate.
+
+When accident occurrence and conditional severity are combined, the difference in unconditional severe accident risk becomes considerably smaller.
+
+This demonstrates how different dimensions of accident risk can partially offset one another.
+
+However, Clusters 2 and 3 do not represent experimentally controlled populations.
+
+Despite their similar distributions across several observed characteristics, other differences may influence their accident outcomes.
+
+Therefore, the observed risk differences should not be interpreted as causal effects of weather.
+
+### 9. Feature Differentiation in Clustering
+
+Unlike supervised learning models, K-Means does not directly estimate a target variable.
+
+Consequently, the conventional prediction-based permutation importance approach used in RQ1–RQ4 cannot be directly interpreted in the same manner for RQ5.
+
+Instead, numerical feature profiles and categorical distributions are examined to identify variables that visibly differentiate the resulting clusters.
+
+| Feature | Observed Segmentation Role |
+|---|---|
+| Road_Type | Distinguishes interstate and non-interstate traffic |
+| Weather | Separates clear-weather and adverse-weather environments |
+| Is_Holiday | Identifies holiday-dominated traffic |
+| Visibility_m | Differentiates visibility conditions |
+| Congestion_Index | Distinguishes traffic congestion levels |
+| Speed_Limit_kmh | Reflects differences in road operating environments |
+| Hour_cos | Reflects temporal differences |
+| Speed_Difference | Reflects differences in speed-related characteristics |
+
+Road_Type, Weather, and Is_Holiday exhibit particularly distinctive cluster profiles.
+
+Visibility, congestion, and speed-related variables also contribute to the descriptive differentiation of traffic environments.
+
+In contrast, driver age, driver experience, vehicle age, and vehicle type exhibit relatively similar distributions across clusters.
+
+These findings represent descriptive evidence of cluster differentiation rather than a formal ranking of clustering feature importance.
+
+Additional feature ablation, effect size analysis, and cluster stability evaluation would be necessary to quantify the relative contribution of individual variables.
+
+### 10. Integration with RQ1–RQ4
+
+| Research Question | Main Predictive or Segmentation Findings |
+|---|---|
+| RQ1 — Accident Occurrence | Congestion, speed limits, and area type |
+| RQ2 — Accident Severity | Vehicle type, road type, and congestion |
+| RQ3 — Emergency Response Time | Baseline response time, congestion, visibility, and dispatch priority |
+| RQ4 — Road Closure Duration | Vehicle type, vehicles involved, collision type, and road condition |
+| RQ5 — Traffic Risk Segmentation | Road type, weather, holiday status, congestion, and visibility |
+
+The clustering results complement the supervised learning findings by providing a population-level perspective on traffic safety.
+
+#### 10.1 Congestion and Accident Occurrence
+
+Congestion_Index is identified as the most influential predictor in RQ1.
+
+In RQ5, Cluster 1 exhibits relatively high congestion and the highest accident occurrence rate, while Cluster 0 exhibits relatively low congestion and the lowest accident occurrence rate.
+
+These findings demonstrate descriptive consistency between the supervised accident occurrence model and the unsupervised traffic segmentation analysis.
+
+However, the consistency does not establish a causal relationship between congestion and accident occurrence.
+
+#### 10.2 Accident Occurrence and Accident Severity
+
+RQ1 and RQ2 investigate accident occurrence and accident severity as separate prediction objectives.
+
+RQ5 further demonstrates the importance of maintaining this distinction.
+
+The cluster with the highest accident occurrence rate does not exhibit the highest conditional severe accident rate.
+
+Consequently, accident frequency alone does not provide a complete representation of transportation safety risk.
+
+#### 10.3 Vehicle Type and Environmental Segmentation
+
+Vehicle_Type is identified as the most influential predictor in both RQ2 and RQ4.
+
+However, vehicle type distributions remain relatively similar across the five clusters.
+
+This finding is not contradictory.
+
+A variable may provide substantial predictive information regarding a particular outcome without strongly differentiating unsupervised traffic segments.
+
+Predictive feature importance and cluster differentiation therefore represent distinct analytical concepts.
+
+#### 10.4 Multidimensional Transportation Safety Framework
+
+Collectively, the five research questions provide a multidimensional framework for transportation safety analysis.
+
+RQ1 examines the likelihood of accident occurrence.
+
+RQ2 investigates accident consequences.
+
+RQ3 evaluates emergency response performance.
+
+RQ4 examines road disruption and recovery duration.
+
+RQ5 identifies recurring traffic environments and compares their associated risk profiles.
+
+Together, these analyses demonstrate that transportation safety cannot be fully characterized using a single outcome or risk measure.
+
+Different stages of the accident process may require different predictive models, explanatory variables, and management priorities.
+
+### 11. Research Limitations and Further Analysis
+
+#### 11.1 Weak Cluster Structure
+
+The selected Silhouette Score of 0.110370 indicates substantial overlap between clusters.
+
+Therefore, the five-cluster solution should be interpreted as exploratory segmentation rather than evidence of five clearly separated natural traffic populations.
+
+The absence of a pronounced elbow further indicates uncertainty regarding the optimal number of clusters.
+
+#### 11.2 Mixed Numerical and Categorical Features
+
+The dataset contains both numerical and categorical variables.
+
+Although K-Means can be applied after appropriate encoding and scaling, Euclidean distance may not always represent similarities between mixed-type observations effectively.
+
+Alternative approaches, such as K-Prototypes or clustering methods based on Gower distance, could be considered.
+
+These alternatives have not been evaluated in the current analysis, so their relative performance cannot be established.
+
+#### 11.3 Feature Scaling and Holiday Effects
+
+The exceptionally high standardized holiday indicator in Cluster 4 suggests that rare binary variables may exert substantial influence on the clustering process.
+
+Sensitivity analysis could compare clustering solutions with the holiday variable included, excluded, or assigned alternative weights.
+
+Similar analysis could examine whether correlated features, such as weather and visibility or road type and speed limits, disproportionately influence the resulting segments.
+
+#### 11.4 Cluster Stability
+
+The current results do not establish whether the five-cluster solution remains stable across different random seeds, initialization settings, or sampled datasets.
+
+Repeated clustering and stability measures, such as the Adjusted Rand Index, could be used to evaluate the consistency of cluster assignments.
+
+Stable and interpretable segments would provide stronger support for the practical relevance of the clustering solution.
+
+#### 11.5 Risk Estimate Uncertainty
+
+Some clusters contain relatively few severe or fatal accidents.
+
+For example, Cluster 4 contains only 11 severe or fatal observations.
+
+Consequently, its estimated conditional severity rate may be sensitive to relatively small changes in accident counts.
+
+Confidence intervals and appropriate statistical comparisons could provide additional information regarding the reliability of observed risk differences.
+
+The current descriptive results do not establish whether all differences between cluster-specific accident rates are statistically significant.
+
+#### 11.6 Outcome Leakage
+
+For exploratory traffic risk segmentation, accident occurrence, accident severity, emergency response time, and road closure duration should ideally be excluded from the clustering inputs when they are subsequently used to evaluate cluster risk profiles.
+
+Including these outcomes directly in cluster formation could create circular interpretations and artificially increase differences between cluster risk profiles.
+
+The reported outputs alone do not independently confirm the complete clustering input specification.
+
+Therefore, the original feature selection code should be reviewed to verify that the segmentation is based on traffic characteristics rather than the outcomes used for subsequent evaluation.
+
+#### 11.7 Synthetic Dataset Limitations
+
+The dataset is synthetically generated, meaning that the observed cluster profiles and accident risk differences may partly reflect assumptions embedded in the data generation process.
+
+The findings therefore demonstrate exploratory segmentation patterns within the available synthetic dataset rather than externally validated real-world traffic risk categories.
+
+Further validation using actual transportation and accident records would be necessary before considering operational implementation.
+
+### 12. Conclusion
+
+The clustering analysis identifies five exploratory traffic segments using K-Means.
+
+The number of clusters is selected by jointly considering the Elbow Method and Silhouette Score.
+
+Although the estimated elbow occurs at k = 6 and the highest Silhouette Score occurs at k = 3, k = 5 provides a reasonable compromise between within-cluster compactness, between-cluster separation, and practical interpretability.
+
+The selected solution achieves an inertia of 179895.802035 and a Silhouette Score of 0.110370.
+
+The five resulting clusters exhibit distinct descriptive traffic characteristics:
+
+| Cluster | Descriptive Profile |
+|---|---|
+| Cluster 0 | Low-congestion, low-frequency but high-conditional-severity traffic |
+| Cluster 1 | Interstate and high-frequency accident traffic |
+| Cluster 2 | Clear-weather, non-interstate traffic |
+| Cluster 3 | Adverse-weather, low-visibility traffic |
+| Cluster 4 | Holiday-dominated traffic |
+
+Cluster 1 exhibits the highest accident occurrence rate and the highest unconditional severe or fatal accident rate.
+
+Cluster 0 exhibits the highest conditional severe or fatal accident rate despite having the lowest accident occurrence rate.
+
+Cluster 2 contributes the largest absolute number of severe or fatal accidents because of its substantial segment size.
+
+These findings demonstrate that accident occurrence, conditional severity, unconditional severe accident risk, and aggregate accident burden represent different dimensions of transportation safety.
+
+Consequently, different traffic safety objectives may require different intervention priorities.
+
+Road type, weather, holiday status, congestion, and visibility provide particularly meaningful descriptive distinctions between the identified segments.
+
+Nevertheless, the relatively low Silhouette Score indicates that the dataset does not contain strongly separated natural clusters.
+
+RQ5 can therefore be answered affirmatively within the scope of exploratory traffic segmentation, but the results should not be interpreted as definitive natural traffic risk classifications.
+
+The analysis provides a complementary perspective to RQ1–RQ4 by demonstrating how different traffic environments exhibit different combinations of accident frequency, accident severity, and overall accident burden.
+
+Further cluster stability evaluation, feature sensitivity analysis, statistical uncertainty assessment, and real-world validation would strengthen the reliability and practical applicability of the findings.
+
+
+
+
+## 9.1 PCA Cluster Visualization
+
+Principal Component Analysis (PCA) is used to project the 
+preprocessed clustering features into two dimensions for visualization.
+
+The original K-Means cluster assignments are preserved. PCA is 
+used only for visualization and does not modify the clustering model.
+
+```{python}
+from sklearn.decomposition import PCA
+from scipy.sparse import issparse
+
+# Retrieve the existing K-Means model
+final_cluster_model = cluster_models[chosen]
+
+# Convert the clustering matrix to dense format if necessary
+Z_pca = Z.toarray() if issparse(Z) else np.asarray(Z)
+
+# Fit PCA using the original clustering training sample
+pca = PCA(n_components=2, random_state=SEED)
+pca_coordinates = pca.fit_transform(Z_pca)
+
+# Preserve the original cluster assignments
+pca_df = pd.DataFrame({
+    'PC1': pca_coordinates[:, 0],
+    'PC2': pca_coordinates[:, 1],
+    'Cluster': final_cluster_model.labels_
+})
+
+# Project the original cluster centers into PCA space
+pca_centers = pca.transform(
+    final_cluster_model.cluster_centers_
+)
+
+# Create the PCA scatter plot
+fig, ax = plt.subplots(figsize=(11, 8))
+
+colors = plt.get_cmap('tab10')
+
+for c in sorted(pca_df['Cluster'].unique()):
+    subset = pca_df[pca_df['Cluster'] == c]
+
+    ax.scatter(
+        subset['PC1'],
+        subset['PC2'],
+        color=colors(int(c)),
+        label=f'Cluster {c}',
+        alpha=0.35,
+        s=15,
+        edgecolors='none'
+    )
+
+# Display cluster centers
+ax.scatter(
+    pca_centers[:, 0],
+    pca_centers[:, 1],
+    marker='X',
+    s=250,
+    color='black',
+    edgecolors='white',
+    linewidths=1.5,
+    label='Cluster Centers',
+    zorder=5
+)
+
+# Label cluster centers
+for c, center in enumerate(pca_centers):
+    ax.annotate(
+        f'C{c}',
+        (center[0], center[1]),
+        xytext=(8, 8),
+        textcoords='offset points',
+        fontsize=11,
+        fontweight='bold'
+    )
+
+# Explained variance
+pc1_var = pca.explained_variance_ratio_[0] * 100
+pc2_var = pca.explained_variance_ratio_[1] * 100
+
+ax.set_xlabel(f'PC1 ({pc1_var:.2f}% Explained Variance)')
+ax.set_ylabel(f'PC2 ({pc2_var:.2f}% Explained Variance)')
+ax.set_title(f'RQ5: PCA Visualization of Traffic Clusters (k = {chosen})')
+
+ax.legend(title='Cluster')
+ax.grid(alpha=0.2)
+
+plt.tight_layout()
+plt.show()
+
+print(f'PC1 explained variance: {pc1_var:.2f}%')
+print(f'PC2 explained variance: {pc2_var:.2f}%')
+print(f'Total explained variance: {pc1_var + pc2_var:.2f}%')
+```
+
+
+
+
+## 9.2 PCA Explained Variance Analysis
+
+The explained variance analysis evaluates how much information 
+is retained by the principal components. A low cumulative explained 
+variance for the first two components indicates that the two-dimensional 
+visualization may not fully represent the original clustering structure.
+
+```{python}
+# Fit PCA with all available components
+pca_full = PCA()
+pca_full.fit(Z_pca)
+
+explained_variance = pca_full.explained_variance_ratio_
+cumulative_variance = np.cumsum(explained_variance)
+
+components = np.arange(1, len(explained_variance) + 1)
+
+# Create explained variance plot
+fig, ax = plt.subplots(figsize=(11, 5))
+
+ax.bar(
+    components,
+    explained_variance * 100,
+    alpha=0.65,
+    label='Individual Explained Variance'
+)
+
+ax.plot(
+    components,
+    cumulative_variance * 100,
+    color='darkorange',
+    marker='o',
+    markersize=4,
+    label='Cumulative Explained Variance'
+)
+
+ax.axhline(
+    y=80,
+    color='gray',
+    linestyle='--',
+    label='80% Explained Variance'
+)
+
+ax.axhline(
+    y=90,
+    color='red',
+    linestyle=':',
+    label='90% Explained Variance'
+)
+
+ax.set_xlabel('Principal Component')
+ax.set_ylabel('Explained Variance (%)')
+ax.set_title('RQ5: PCA Explained Variance')
+ax.legend()
+ax.grid(axis='y', alpha=0.2)
+
+plt.tight_layout()
+plt.show()
+
+# Number of components required to retain information
+n_components_80 = np.searchsorted(
+    cumulative_variance, 0.80
+) + 1
+
+n_components_90 = np.searchsorted(
+    cumulative_variance, 0.90
+) + 1
+
+print(f'Components required for 80% variance: {n_components_80}')
+print(f'Components required for 90% variance: {n_components_90}')
+print(f'First two components: {cumulative_variance[1]:.2%}')
+
+variance_table = pd.DataFrame({
+    'Principal Component': components,
+    'Explained Variance': explained_variance,
+    'Cumulative Explained Variance': cumulative_variance
+})
+
+display(variance_table.round(4))
+```
+
+
+
+
+## 9.3 Cluster Size Distribution
+
+Cluster size analysis examines the distribution of all traffic 
+observations across the selected clusters and identifies potential 
+imbalances in segment sizes.
+
+```{python}
+# Apply the existing preprocessing and clustering model
+Z_all_plot = cluster_prep.transform(df[cluster_features])
+
+all_cluster_labels = final_cluster_model.predict(Z_all_plot)
+
+cluster_sizes_plot = (
+    pd.Series(all_cluster_labels)
+    .value_counts()
+    .sort_index()
+    .rename_axis('Cluster')
+    .to_frame('Records')
+)
+
+cluster_sizes_plot['Percentage'] = (
+    cluster_sizes_plot['Records'] /
+    cluster_sizes_plot['Records'].sum() * 100
+)
+
+display(cluster_sizes_plot.round(2))
+
+fig, ax = plt.subplots(figsize=(9, 6))
+
+bars = ax.bar(
+    cluster_sizes_plot.index.astype(str),
+    cluster_sizes_plot['Records'],
+    color=[
+        colors(int(c)) for c in cluster_sizes_plot.index
+    ]
+)
+
+for bar, count, percentage in zip(
+    bars,
+    cluster_sizes_plot['Records'],
+    cluster_sizes_plot['Percentage']
+):
+    ax.text(
+        bar.get_x() + bar.get_width() / 2,
+        bar.get_height(),
+        f'{count:,}\n({percentage:.2f}%)',
+        ha='center',
+        va='bottom'
+    )
+
+ax.set_xlabel('Cluster')
+ax.set_ylabel('Number of Traffic Records')
+ax.set_title('RQ5: Cluster Size Distribution')
+ax.set_ylim(0, cluster_sizes_plot['Records'].max() * 1.18)
+ax.grid(axis='y', alpha=0.2)
+
+plt.tight_layout()
+plt.show()
+```
+
+
+
+
+
+## 9.4 Silhouette Diagram by Cluster
+
+The silhouette diagram evaluates the cohesion and separation of 
+individual clusters. Positive silhouette values indicate relatively 
+appropriate cluster assignments, while negative values suggest 
+potential overlap or ambiguous assignments.
+
+A reproducible sample is used to reduce computational cost.
+
+```{python}
+from sklearn.metrics import silhouette_samples
+
+# Use the original silhouette evaluation sample
+Z_silhouette = Z[idx]
+labels_silhouette = final_cluster_model.labels_[idx]
+
+# Calculate individual silhouette coefficients
+sample_silhouette_values = silhouette_samples(
+    Z_silhouette,
+    labels_silhouette
+)
+
+average_silhouette = sample_silhouette_values.mean()
+
+fig, ax = plt.subplots(figsize=(10, 7))
+
+y_lower = 10
+
+silhouette_summary = []
+
+for c in sorted(np.unique(labels_silhouette)):
+
+    cluster_values = sample_silhouette_values[
+        labels_silhouette == c
+    ]
+
+    cluster_values = np.sort(cluster_values)
+
+    size = len(cluster_values)
+    y_upper = y_lower + size
+
+    ax.fill_betweenx(
+        np.arange(y_lower, y_upper),
+        0,
+        cluster_values,
+        facecolor=colors(int(c)),
+        edgecolor=colors(int(c)),
+        alpha=0.75
+    )
+
+    ax.text(
+        -0.08,
+        y_lower + size / 2,
+        f'C{c}'
+    )
+
+    silhouette_summary.append({
+        'Cluster': c,
+        'Sample Size': size,
+        'Mean Silhouette': cluster_values.mean(),
+        'Median Silhouette': np.median(cluster_values),
+        'Negative Silhouette (%)':
+            (cluster_values < 0).mean() * 100
+    })
+
+    y_lower = y_upper + 10
+
+ax.axvline(
+    average_silhouette,
+    color='red',
+    linestyle='--',
+    label=f'Average Silhouette = {average_silhouette:.4f}'
+)
+
+ax.axvline(
+    0,
+    color='black',
+    linewidth=0.8
+)
+
+ax.set_xlabel('Silhouette Coefficient')
+ax.set_ylabel('Cluster')
+ax.set_title(f'RQ5: Silhouette Diagram (k = {chosen})')
+ax.set_yticks([])
+ax.legend()
+
+plt.tight_layout()
+plt.show()
+
+silhouette_summary_df = pd.DataFrame(silhouette_summary)
+
+display(silhouette_summary_df.round(4))
+```
+
+
+
+# 10. Results and reusable predictions
+
+The following summary is generated from actual execution, not assumed model rankings. Classification and regression scores are not directly comparable across questions. If a baseline wins, report that predictive improvement is not established. Feature importance is descriptive, and this synthetic dataset cannot establish causal effects, real-world generalization, or the impact of a policy intervention. Cluster profiles are exploratory and require external validation.
+
+```{python}
+summary=pd.DataFrame([{'RQ':key,'Best_Model':r['best'],**r['test']} for key,r in results.items()])
+display(summary)
+for key,r in results.items():
+    print(key, 'Selected:',r['best'], '| Top predictive features:',r['importance'].feature.head(3).tolist())
+# Example inference using the selected fitted pipeline and raw engineered columns.
+for key,r in results.items():
+    source=df if key=='RQ1' else acc
+    example=source[r['features']].iloc[[0]]
+    model=r['model']
+    if key in ['RQ1','RQ2']:
+        print(key,'Example positive probability:',model.predict_proba(example)[0,1])
+    else:
+        print(key,'Example predicted minutes:',model.predict(example)[0])
+```
